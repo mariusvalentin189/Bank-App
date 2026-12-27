@@ -1,74 +1,49 @@
-import mysql.connector
+"""SQLite connection and transaction handling.
+
+The database file lives at Databases/bank.db next to the project. Set the
+environment variable BANK_APP_DB to use a different file (the tests use a
+temporary database).
+"""
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DB_PATH = PROJECT_ROOT / "Databases" / "bank.db"
+SCHEMA_PATH = Path(__file__).resolve().parent / "users_database.sql"
+
 
 class DatabaseManager:
-    def __init__(self):
-        user_password = ""
-        with open('Credentials/data.txt', 'r') as file:
-            user_password = file.read()
-
-        # Connect to the database
-        self.__conn = mysql.connector.connect(
-            host="localhost",
-            user="root",
-            password=user_password,
-            database="users_database"
-        )
-        self.__cursor = self.__conn.cursor()
-
-    def insert_user_data(self, user_data):
-        self.__start_connection()
-
-        # Create an INSERT query
-        sql = "INSERT INTO users (user_id, first_name, last_name, pin, phone_number, email, user_password) VALUES (%s, %s, %s, %s, %s, %s, %s)"
-        values = (int(user_data[0]), str(user_data[1]), str(user_data[2]), str(user_data[3]), str(user_data[4]), str(user_data[5]), str(user_data[6]))
-
-        # Execute the query
-        self.__cursor.execute(sql, values)
-
-        # Commit the transaction
-        self.__conn.commit()
-
-        self.__close_connection()
-
-    def already_registered_user(self, email):
-        self.__start_connection()
-        self.__cursor.execute("SELECT * FROM users WHERE email = %s", (email,))
-        user_data = self.__cursor.fetchall()
-        self.__close_connection()
-
-        return len(user_data) > 0
-
-    def check_user_data(self, email, password):
-        login_status = 0
-        self.__start_connection()
-        self.__cursor.execute("SELECT user_password FROM users WHERE email = %s", (email,))
-        found_user = self.__cursor.fetchone()
-        self.__close_connection()
-        if not found_user:
-            login_status = 1
-        elif found_user[0] != password:
-            login_status = 2
+    def __init__(self, db_path: str | Path | None = None):
+        if db_path is not None:
+            path = Path(db_path)
+        elif os.environ.get("BANK_APP_DB"):
+            path = Path(os.environ["BANK_APP_DB"])
         else:
-            login_status = 3
-        
-        return login_status
-    
-    def get_user_info(self, email):
-        self.__start_connection()
-        self.__cursor.execute("SELECT * FROM users WHERE email = %s", (email,))
-        found_user = self.__cursor.fetchone()
-        self.__close_connection()
+            path = DEFAULT_DB_PATH
 
-        return found_user
-    
-    def __close_connection(self):
-        # Close connection
-        self.__cursor.close()
-        self.__conn.close()
+        self.db_path = path
+        if str(path) != ":memory:":
+            path.parent.mkdir(parents=True, exist_ok=True)
 
-    def __start_connection(self):
-        # Start connection
-        self.__conn._open_connection()
-        self.__cursor = self.__conn.cursor()
+        self._conn = sqlite3.connect(str(path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-        
+    @contextmanager
+    def transaction(self):
+        """Yield the connection inside a transaction. Commits on success, rolls back on error."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
+
+    def close(self) -> None:
+        self._conn.close()
