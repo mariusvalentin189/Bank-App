@@ -255,8 +255,6 @@ Possible next steps:
 - Scheduled transfers that reserve funds.
 - More reporting options (CSV import, monthly summaries).
 
-See [ROADMAP.md](ROADMAP.md) for a short list of what is done and what is next.
-
 ## License
 
 Released under the [MIT License](LICENSE). You can use, change, and share this code for any purpose, as long as you keep the copyright notice and license text.
