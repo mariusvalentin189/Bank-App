@@ -25,8 +25,8 @@ def from_cents(value_cents: int) -> Decimal:
     return (Decimal(value_cents) / 100).quantize(CENT)
 
 
-def format_money(value_cents: int, *, sign: bool = False) -> str:
-    """Format cents for display, for example '1,250.00 RON' or '-50.00 RON'."""
+def format_money(value_cents: int, *, sign: bool = False, currency: str = CURRENCY) -> str:
+    """Format cents for display, for example '1,250.00 RON' or '-50.00 EUR'."""
     amount = from_cents(abs(value_cents))
     prefix = ""
     if sign:
@@ -36,7 +36,7 @@ def format_money(value_cents: int, *, sign: bool = False) -> str:
             prefix = "-"
     elif value_cents < 0:
         prefix = "-"
-    return f"{prefix}{amount:,.2f} {CURRENCY}"
+    return f"{prefix}{amount:,.2f} {currency}"
 
 
 def parse_amount(value, *, minimum=DEFAULT_MINIMUM, maximum=MAX_OPERATION) -> Decimal:
@@ -71,7 +71,7 @@ def parse_amount(value, *, minimum=DEFAULT_MINIMUM, maximum=MAX_OPERATION) -> De
     if amount != rounded:
         raise ValidationError("Use at most 2 decimal places.")
     if rounded < minimum:
-        raise ValidationError(f"The minimum amount is {format_money(cents(minimum))}.")
+        raise ValidationError(f"The minimum amount is {cents(minimum):,.2f}.")
     if rounded > maximum:
-        raise ValidationError(f"The maximum for one operation is {format_money(cents(maximum))}.")
+        raise ValidationError(f"The maximum for one operation is {cents(maximum):,.2f}.")
     return rounded

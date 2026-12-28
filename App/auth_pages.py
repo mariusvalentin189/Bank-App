@@ -1,7 +1,6 @@
 """Login and registration pages shown before the user enters the bank."""
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
 
 from Core.errors import BankError
 from Custom.custom_classes import DigitOnlyLineEdit
@@ -12,6 +11,7 @@ from .widgets import (
     make_brand_mark,
     make_label,
     primary_button,
+    secondary_button,
 )
 
 
@@ -106,7 +106,11 @@ class LoginPage(QWidget):
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.returnPressed.connect(self._login)
         layout.addWidget(Field("Password", self.password))
-        layout.addSpacing(16)
+        forgot_row = QHBoxLayout()
+        forgot_row.addStretch(1)
+        forgot_row.addWidget(link_button("Forgot password?", self._open_reset))
+        layout.addLayout(forgot_row)
+        layout.addSpacing(10)
 
         self.banner = Banner()
         layout.addWidget(self.banner)
@@ -122,6 +126,14 @@ class LoginPage(QWidget):
         footer.addWidget(link_button("Create an account", lambda: self._app.show_register()))
         footer.addStretch(1)
         layout.addLayout(footer)
+        layout.addSpacing(14)
+
+        theme_row = QHBoxLayout()
+        theme_row.addStretch(1)
+        self.theme_button = link_button("Dark mode", self._app.toggle_theme)
+        theme_row.addWidget(self.theme_button)
+        theme_row.addStretch(1)
+        layout.addLayout(theme_row)
 
         wrapper = _wrap_auth_page(form)
         outer = QVBoxLayout(self)
@@ -150,10 +162,102 @@ class LoginPage(QWidget):
         else:
             self.email.setFocus()
 
-    def reset_form(self) -> None:
-        self.email.clear()
-        self.password.clear()
+    def _open_reset(self) -> None:
+        dialog = ResetPasswordDialog(self, self._app.service, self.email.text().strip())
+        if dialog.exec():
+            self._app.show_login(
+                email=self.email.text().strip(),
+                message="Your password was reset. Log in with your new password.",
+                state="success",
+            )
+
+class ResetPasswordDialog(QDialog):
+    """Two-step password reset with a one-time recovery code.
+
+    This demo sends no email, so the code is shown in the dialog after it is
+    created. The database stores only a hash of the code.
+    """
+
+    def __init__(self, parent, service, email: str = ""):
+        super().__init__(parent)
+        self._service = service
+
+        self.setObjectName("Dialog")
+        self.setWindowTitle("Reset password")
+        self.setModal(True)
+        self.setFixedWidth(430)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(26, 22, 26, 22)
+        layout.setSpacing(10)
+
+        layout.addWidget(make_label("Reset your password", "DialogTitle"))
+        layout.addWidget(
+            make_label(
+                "Enter your email to create a one-time recovery code. The code is valid for 24 hours.",
+                "HintLabel",
+                wrap=True,
+            )
+        )
+
+        self.email = QLineEdit(email)
+        self.email.setPlaceholderText("name@example.com")
+        layout.addWidget(Field("Email", self.email))
+
+        send_row = QHBoxLayout()
+        send_row.addStretch(1)
+        send_row.addWidget(secondary_button("Send code", self._send_code))
+        layout.addLayout(send_row)
+
+        self.banner = Banner()
+        layout.addWidget(self.banner)
+
+        self.code = QLineEdit()
+        self.code.setPlaceholderText("Recovery code")
+        layout.addWidget(Field("Recovery code", self.code))
+
+        self.new_password = QLineEdit()
+        self.new_password.setPlaceholderText("At least 8 characters")
+        self.new_password.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(Field("New password", self.new_password))
+
+        self.confirm_password = QLineEdit()
+        self.confirm_password.setPlaceholderText("Repeat the new password")
+        self.confirm_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm_password.returnPressed.connect(self._reset)
+        layout.addWidget(Field("Confirm new password", self.confirm_password))
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(10)
+        buttons.addStretch(1)
+        buttons.addWidget(secondary_button("Cancel", self.reject))
+        buttons.addWidget(primary_button("Reset password", self._reset))
+        layout.addLayout(buttons)
+
+    def _send_code(self) -> None:
         self.banner.clear()
+        code = self._service.generate_recovery_code(self.email.text())
+        if code is None:
+            self.banner.show_message(
+                "If an account exists for this email, a recovery code was created.",
+                "info",
+            )
+            return
+        self.banner.show_message(
+            f"Recovery code (shown here because this demo sends no email): {code}",
+            "info",
+        )
+
+    def _reset(self) -> None:
+        self.banner.clear()
+        try:
+            self._service.reset_password_with_recovery_code(
+                self.code.text(), self.new_password.text(), self.confirm_password.text()
+            )
+        except BankError as error:
+            self.banner.show_message(str(error), "error")
+            return
+        self.accept()
 
 
 class RegisterPage(QWidget):
@@ -230,6 +334,14 @@ class RegisterPage(QWidget):
         footer.addWidget(link_button("Log in", lambda: self._app.show_login()))
         footer.addStretch(1)
         layout.addLayout(footer)
+        layout.addSpacing(14)
+
+        theme_row = QHBoxLayout()
+        theme_row.addStretch(1)
+        self.theme_button = link_button("Dark mode", self._app.toggle_theme)
+        theme_row.addWidget(self.theme_button)
+        theme_row.addStretch(1)
+        layout.addLayout(theme_row)
 
         wrapper = _wrap_auth_page(form)
         outer = QVBoxLayout(self)
@@ -251,19 +363,16 @@ class RegisterPage(QWidget):
         except BankError as error:
             self.banner.show_message(str(error), "error")
             return
-        self.reset_form()
+        self.reset()
         self._app.login_succeeded(
             user, notice=f"Welcome, {user.first_name}! Your Current account is ready."
         )
 
-    def reset_form(self) -> None:
+    def reset(self) -> None:
         for field in (
             self.first_name, self.last_name, self.cnp, self.phone,
             self.email, self.password, self.confirm_password,
         ):
             field.clear()
         self.banner.clear()
-
-    def reset(self) -> None:
-        self.reset_form()
         self.first_name.setFocus()

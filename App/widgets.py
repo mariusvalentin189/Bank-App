@@ -147,7 +147,8 @@ class Field(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
-        layout.addWidget(make_label(label_text, "FieldLabel"))
+        self.label_widget = make_label(label_text, "FieldLabel")
+        layout.addWidget(self.label_widget)
         layout.addWidget(widget)
         if hint_text:
             layout.addWidget(make_label(hint_text, "HintLabel", wrap=True))

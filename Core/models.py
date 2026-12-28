@@ -4,10 +4,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
-from .money import CENT, cents, format_money, from_cents
+from .money import CENT, CURRENCY, cents, format_money, from_cents
 
 ACCOUNT_TYPES = ("Current", "Savings")
 ACCOUNT_LABELS = {"Current": "Current account", "Savings": "Savings account"}
+
+CURRENCIES = ("RON", "EUR", "USD")
+CURRENCY_LABELS = {"RON": "Romanian Leu", "EUR": "Euro", "USD": "US Dollar"}
+DEFAULT_CURRENCY = CURRENCY
+DEFAULT_DAILY_LIMIT_CENTS = 500_000  # 5,000.00 RON
 
 
 def deposit_interest_cents(principal_cents: int, annual_rate: Decimal, months: int) -> int:
@@ -26,6 +31,9 @@ class User:
     phone: str
     email: str
     created_at: str
+    daily_spent_cents: int = 0
+    daily_spent_date: str | None = None
+    daily_spend_limit_cents: int = DEFAULT_DAILY_LIMIT_CENTS
 
     @property
     def full_name(self) -> str:
@@ -50,6 +58,7 @@ class Account:
     user_id: int
     account_number: str
     account_type: str
+    currency: str
     balance_cents: int
     created_at: str
 
@@ -58,12 +67,8 @@ class Account:
         return ACCOUNT_LABELS.get(self.account_type, self.account_type)
 
     @property
-    def balance(self) -> Decimal:
-        return from_cents(self.balance_cents)
-
-    @property
     def formatted_balance(self) -> str:
-        return format_money(self.balance_cents)
+        return format_money(self.balance_cents, currency=self.currency)
 
     @property
     def formatted_number(self) -> str:
@@ -90,14 +95,15 @@ class Transaction:
     created_at: str
     account_number: str = ""
     account_type: str = ""
+    currency: str = DEFAULT_CURRENCY
 
     @property
     def formatted_amount(self) -> str:
-        return format_money(self.amount_cents, sign=True)
+        return format_money(self.amount_cents, sign=True, currency=self.currency)
 
     @property
     def formatted_balance(self) -> str:
-        return format_money(self.balance_after_cents)
+        return format_money(self.balance_after_cents, currency=self.currency)
 
     @property
     def is_credit(self) -> bool:
@@ -122,7 +128,8 @@ class DepositProduct:
 
     @property
     def label(self) -> str:
-        return f"{self.months} months"
+        unit = "month" if self.months == 1 else "months"
+        return f"{self.months} {unit}"
 
     @property
     def formatted_rate(self) -> str:
@@ -131,10 +138,6 @@ class DepositProduct:
     @property
     def minimum_cents(self) -> int:
         return cents(self.min_amount)
-
-    @property
-    def formatted_minimum(self) -> str:
-        return format_money(self.minimum_cents)
 
     def interest_cents(self, principal_cents: int) -> int:
         return deposit_interest_cents(principal_cents, self.annual_rate, self.months)
@@ -157,6 +160,7 @@ class TermDeposit:
     status: str
     payout_cents: int | None
     settled_at: str | None
+    currency: str = DEFAULT_CURRENCY
 
     @property
     def is_active(self) -> bool:
@@ -168,7 +172,7 @@ class TermDeposit:
 
     @property
     def formatted_principal(self) -> str:
-        return format_money(self.principal_cents)
+        return format_money(self.principal_cents, currency=self.currency)
 
     @property
     def expected_payout_cents(self) -> int:
@@ -182,11 +186,11 @@ class TermDeposit:
 
     @property
     def formatted_payout(self) -> str:
-        return format_money(self.expected_payout_cents)
+        return format_money(self.expected_payout_cents, currency=self.currency)
 
     @property
     def formatted_interest(self) -> str:
-        return format_money(self.expected_interest_cents)
+        return format_money(self.expected_interest_cents, currency=self.currency)
 
     @property
     def title(self) -> str:

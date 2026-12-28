@@ -32,6 +32,46 @@ class DatabaseManager:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Add columns that existing databases may be missing."""
+        existing = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(accounts)").fetchall()
+        }
+        if "currency" not in existing:
+            self._conn.execute(
+                "ALTER TABLE accounts ADD COLUMN currency TEXT NOT NULL DEFAULT 'RON' CHECK (currency IN ('RON', 'EUR', 'USD'))"
+            )
+        existing_users = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        for column, definition in (
+            ("recovery_code", "TEXT"),
+            ("recovery_code_created_at", "TEXT"),
+            ("daily_spent_cents", "INTEGER NOT NULL DEFAULT 0 CHECK (daily_spent_cents >= 0)"),
+            ("daily_spent_date", "TEXT"),
+            ("daily_spend_limit_cents", "INTEGER NOT NULL DEFAULT 500000 CHECK (daily_spend_limit_cents >= 0)"),
+        ):
+            if column not in existing_users:
+                self._conn.execute(
+                    f"ALTER TABLE users ADD COLUMN {column} {definition}"
+                )
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        """Read a small app setting, for example the chosen theme."""
+        row = self._conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row is not None else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """INSERT INTO settings (key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (key, value),
+            )
 
     @contextmanager
     def transaction(self):

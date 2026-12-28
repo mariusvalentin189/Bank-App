@@ -3,10 +3,15 @@ from decimal import Decimal
 
 from Core import validators
 from Core.errors import ValidationError
-from Core.models import deposit_interest_cents
+from Core.models import Transaction, deposit_interest_cents
 from Core.money import cents, format_money, from_cents, parse_amount
 from Core.products import DEPOSIT_PRODUCTS, product_for
-from Core.security import generate_account_number, hash_password, verify_password
+from Core.security import (
+    generate_account_number,
+    hash_password,
+    hash_recovery_code,
+    verify_password,
+)
 
 
 class MoneyTests(unittest.TestCase):
@@ -21,6 +26,8 @@ class MoneyTests(unittest.TestCase):
         self.assertEqual(format_money(-5000), "-50.00 RON")
         self.assertEqual(format_money(5000, sign=True), "+50.00 RON")
         self.assertEqual(format_money(-5000, sign=True), "-50.00 RON")
+        self.assertEqual(format_money(2015, currency="EUR"), "20.15 EUR")
+        self.assertEqual(format_money(-1075, sign=True, currency="USD"), "-10.75 USD")
 
     def test_parse_amount_accepts_common_formats(self):
         self.assertEqual(parse_amount("250"), Decimal("250.00"))
@@ -42,6 +49,10 @@ class MoneyTests(unittest.TestCase):
             parse_amount("1000000.01")
         with self.assertRaises(ValidationError):
             parse_amount(None)
+        with self.assertRaises(ValidationError) as error:
+            parse_amount("50", minimum=Decimal("100"))
+        self.assertNotIn("RON", str(error.exception))
+        self.assertEqual(parse_amount("0", minimum=Decimal("0")), Decimal("0.00"))
 
 
 class ValidatorTests(unittest.TestCase):
@@ -112,6 +123,13 @@ class SecurityTests(unittest.TestCase):
         for bad in ("", "plain", "md5$1$aa$bb", "pbkdf2_sha256$x$zz$yy", None):
             self.assertFalse(verify_password("secret12", bad))
 
+    def test_recovery_code_hash(self):
+        first = hash_recovery_code("abc123")
+        self.assertEqual(first, hash_recovery_code("abc123"))
+        self.assertNotEqual(first, hash_recovery_code("abc124"))
+        self.assertEqual(len(first), 64)
+        self.assertNotIn("abc123", first)
+
     def test_generate_account_number(self):
         existing = {"40" + "0" * 14}
         number = generate_account_number(existing)
@@ -130,14 +148,31 @@ class ProductTests(unittest.TestCase):
 
     def test_product_lookup(self):
         self.assertEqual(product_for(12).months, 12)
+        self.assertEqual(product_for(1).label, "1 month")
+        self.assertEqual(product_for(12).label, "12 months")
         self.assertEqual(product_for("6").months, 6)
-        for bad in (0, 9, "abc", None):
+        self.assertEqual(product_for(9).months, 9)
+        self.assertEqual(product_for(24).months, 24)
+        for bad in (0, 5, 11, "abc", None):
             with self.assertRaises(ValidationError):
                 product_for(bad)
 
     def test_products_have_valid_terms(self):
-        self.assertEqual([p.months for p in DEPOSIT_PRODUCTS], [3, 6, 12])
+        self.assertEqual([p.months for p in DEPOSIT_PRODUCTS], [1, 3, 6, 9, 12, 18, 24])
         self.assertTrue(all(p.annual_rate > 0 for p in DEPOSIT_PRODUCTS))
+        self.assertEqual(product_for(18).minimum_cents, 50000)
+        self.assertEqual(product_for(24).minimum_cents, 100000)
+
+
+class TransactionModelTests(unittest.TestCase):
+    def test_transaction_formats_in_its_currency(self):
+        tx = Transaction(
+            id=1, account_id=2, kind="transfer_in", amount_cents=2015,
+            description="Transfer", balance_after_cents=12015, created_at="2026-12-27T10:00:00",
+            currency="EUR",
+        )
+        self.assertEqual(tx.formatted_amount, "+20.15 EUR")
+        self.assertEqual(tx.formatted_balance, "120.15 EUR")
 
 
 if __name__ == "__main__":

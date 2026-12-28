@@ -1,6 +1,11 @@
-"""The signed-in part of My Bank: sidebar plus all banking pages."""
+"""The signed-in part of My Bank: sidebar plus all banking pages.
+
+Possible future work: a dark theme and keyboard shortcuts. See ROADMAP.md.
+"""
 
 from datetime import date
+from decimal import Decimal
+from pathlib import Path
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QBrush, QColor
@@ -9,7 +14,9 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -27,9 +34,16 @@ from PyQt6.QtWidgets import (
 
 from Core.bank_service import add_months
 from Core.errors import BankError
-from Core.models import DepositProduct
-from Core.money import cents, format_money, parse_amount
+from Core.models import (
+    ACCOUNT_TYPES,
+    CURRENCIES,
+    CURRENCY_LABELS,
+    DEFAULT_CURRENCY,
+    DepositProduct,
+)
+from Core.money import cents, format_money, from_cents, parse_amount
 from Core.products import DEPOSIT_PRODUCTS, product_for
+from .theme import PALETTES, toggle_label
 from .widgets import (
     Banner,
     Card,
@@ -111,7 +125,8 @@ class AmountDialog(QDialog):
 
         self.amount = QLineEdit()
         self.amount.setPlaceholderText("0.00")
-        layout.addWidget(Field("Amount (RON)", self.amount))
+        self._amount_field = Field("Amount", self.amount)
+        layout.addWidget(self._amount_field)
         layout.addSpacing(10)
 
         self.note = QLineEdit()
@@ -143,7 +158,9 @@ class AmountDialog(QDialog):
             account = self._service.get_account(self._user_id, account_id)
         except BankError:
             self.available_label.setText("")
+            self._amount_field.label_widget.setText("Amount")
             return
+        self._amount_field.label_widget.setText(f"Amount ({account.currency})")
         self.available_label.setText(f"Available balance: {account.formatted_balance}")
 
     def _confirm(self) -> None:
@@ -164,18 +181,21 @@ class AmountDialog(QDialog):
         verb = "Deposited" if deposit else "Withdrew"
         preposition = "into" if deposit else "from"
         self.result_text = (
-            f"{verb} {format_money(cents(amount))} {preposition} your {updated.type_label} "
-            f"({updated.formatted_number})."
+            f"{verb} {format_money(cents(amount), currency=updated.currency)} {preposition} "
+            f"your {updated.type_label} ({updated.formatted_number})."
         )
         self.accept()
 
 
 class BankShell(QWidget):
-    def __init__(self, service, on_logout):
+    def __init__(self, service, on_logout, on_toggle_theme):
         super().__init__()
         self.service = service
         self.user = None
+        self.theme = "light"
+        self._notice: str | None = None
         self._on_logout = on_logout
+        self._on_toggle_theme = on_toggle_theme
         self.setObjectName("Root")
 
         layout = QHBoxLayout(self)
@@ -271,7 +291,10 @@ class BankShell(QWidget):
             layout.addWidget(button)
 
         layout.addStretch()
-        layout.addWidget(make_button_logout(self._logout))
+        self.theme_button = make_sidebar_button(toggle_label(self.theme), self._on_toggle_theme)
+        layout.addWidget(self.theme_button)
+        layout.addSpacing(6)
+        layout.addWidget(make_sidebar_button("Log out", self._logout))
         return sidebar
 
     def _scroll(self, page: QWidget) -> QScrollArea:
@@ -284,17 +307,26 @@ class BankShell(QWidget):
 
     # -------------------------------------------------------------- navigation
 
-    def set_user(self, user, notice=None) -> None:
+    def set_user(self, user, notice: str | None = None) -> None:
         self.user = user
         self.avatar.setText(user.initials)
         self.user_name.setText(user.full_name)
         self.user_email.setText(shorten(user.email, 20))
         self.user_email.setToolTip(user.email)
-        if notice:
-            self.overview_page.banner.show_message(notice[0], notice[1])
-        else:
-            self.overview_page.banner.clear()
+        self._notice = notice
         self.go_to(PAGE_OVERVIEW)
+
+    def set_theme(self, theme: str, label: str) -> None:
+        self.theme = theme
+        self.theme_button.setText(label)
+        if self.user is not None:
+            self.refresh()
+
+    def open_amount_dialog(self, kind: str, account_id: int | None = None) -> str | None:
+        """Show the deposit or withdraw dialog. Return the message, or None if cancelled."""
+        accounts = self.service.get_accounts(self.user.id)
+        dialog = AmountDialog(self, self.service, self.user.id, kind, accounts, account_id)
+        return dialog.result_text if dialog.exec() else None
 
     def clear_user(self) -> None:
         self.user = None
@@ -314,24 +346,44 @@ class BankShell(QWidget):
     def refresh(self) -> None:
         if self.user is None:
             return
+        messages = []
+        if self._notice:
+            messages.append(self._notice)
+            self._notice = None
         notice = self._settle()
-        self._page_widgets[self.pages.currentIndex()].refresh()
         if notice:
-            self.overview_page.banner.show_message(notice, "success")
+            messages.append(notice)
+        self._page_widgets[self.pages.currentIndex()].refresh()
+        if messages:
+            self.overview_page.banner.show_message(" ".join(messages), "success")
 
     def _settle(self) -> str | None:
+        """Pay matured term deposits and run scheduled transfers that are due."""
+        notices = []
         settled = self.service.settle_term_deposits(self.user.id)
-        if not settled:
-            return None
-        total = sum(deposit.expected_payout_cents for deposit in settled)
-        return f"A term deposit matured and {format_money(total)} was paid into your account."
+        if settled:
+            total = sum(
+                self.service.convert_amount(
+                    deposit.expected_payout_cents, deposit.currency, DEFAULT_CURRENCY
+                )
+                for deposit in settled
+            )
+            notices.append(
+                f"A term deposit matured and {format_money(total)} was paid into your account."
+            )
+        for transfer in self.service.execute_scheduled_transfers(self.user.id):
+            amount = format_money(transfer["amount_cents"], currency=transfer["from_currency"])
+            notices.append(
+                f"Scheduled transfer of {amount} to ...{transfer['to_account_number'][-4:]} was executed."
+            )
+        return " ".join(notices) if notices else None
 
     def _logout(self) -> None:
         self._on_logout()
 
 
-def make_button_logout(on_click) -> QPushButton:
-    button = QPushButton("Log out")
+def make_sidebar_button(text: str, on_click) -> QPushButton:
+    button = QPushButton(text)
     button.setObjectName("LogoutButton")
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     button.clicked.connect(lambda checked=False: on_click())
@@ -366,7 +418,7 @@ class OverviewPage(QWidget):
         card_layout.setSpacing(20)
         left = QVBoxLayout()
         left.setSpacing(2)
-        left.addWidget(make_label("Total balance", "TotalLabel"))
+        left.addWidget(make_label("Total balance (RON)", "TotalLabel"))
         self.total_value = make_label("0.00 RON", "TotalValue")
         left.addWidget(self.total_value)
         self.total_sub = make_label("", "TotalSub")
@@ -378,13 +430,13 @@ class OverviewPage(QWidget):
         right.setSpacing(34)
         available_col = QVBoxLayout()
         available_col.setSpacing(2)
-        available_col.addWidget(make_label("Available to spend", "MiniLabel"))
+        available_col.addWidget(make_label("Available to spend (RON)", "MiniLabel"))
         self.available_value = make_label("0.00 RON", "MiniValue")
         available_col.addWidget(self.available_value)
         right.addLayout(available_col)
         deposits_col = QVBoxLayout()
         deposits_col.setSpacing(2)
-        deposits_col.addWidget(make_label("In term deposits", "MiniLabel"))
+        deposits_col.addWidget(make_label("In term deposits (RON)", "MiniLabel"))
         self.locked_value = make_label("0.00 RON", "MiniValue")
         deposits_col.addWidget(self.locked_value)
         right.addLayout(deposits_col)
@@ -433,11 +485,9 @@ class OverviewPage(QWidget):
         layout.addStretch()
 
     def _change_balance(self, kind: str) -> None:
-        user = self.shell.user
-        accounts = self.shell.service.get_accounts(user.id)
-        dialog = AmountDialog(self, self.shell.service, user.id, kind, accounts)
-        if dialog.exec():
-            self.banner.show_message(dialog.result_text, "success")
+        result = self.shell.open_amount_dialog(kind)
+        if result:
+            self.banner.show_message(result, "success")
         self.shell.refresh()
 
     def refresh(self) -> None:
@@ -448,8 +498,15 @@ class OverviewPage(QWidget):
         accounts = service.get_accounts(user.id)
         deposits = service.list_term_deposits(user.id)
         active = [deposit for deposit in deposits if deposit.is_active]
-        available = sum(account.balance_cents for account in accounts)
-        locked = sum(deposit.principal_cents for deposit in active)
+        # The totals convert every currency to RON so they can be added together.
+        available = sum(
+            service.convert_amount(account.balance_cents, account.currency, DEFAULT_CURRENCY)
+            for account in accounts
+        )
+        locked = sum(
+            service.convert_amount(deposit.principal_cents, deposit.currency, DEFAULT_CURRENCY)
+            for deposit in active
+        )
 
         self.subtitle.setText(f"Welcome back, {user.first_name}. Here is your money at a glance.")
         self.total_value.setText(format_money(available + locked))
@@ -527,8 +584,19 @@ class AccountsPage(QWidget):
         header_row.setSpacing(12)
         header_row.addWidget(make_header("Accounts", "Open new accounts and move money in or out."), 1)
         header_row.addStretch()
-        header_row.addWidget(secondary_button("+ Current account", lambda: self._open_account("Current")))
-        header_row.addWidget(secondary_button("+ Savings account", lambda: self._open_account("Savings")))
+
+        self.currency_box = QComboBox()
+        for currency in CURRENCIES:
+            self.currency_box.addItem(f"{currency}  ({CURRENCY_LABELS[currency]})", currency)
+        header_row.addWidget(Field("Currency", self.currency_box))
+
+        for account_type in ACCOUNT_TYPES:
+            header_row.addWidget(
+                secondary_button(
+                    f"+ {account_type} account",
+                    lambda checked=False, t=account_type: self._open_account(t),
+                )
+            )
         layout.addLayout(header_row)
 
         self.banner = Banner()
@@ -540,22 +608,24 @@ class AccountsPage(QWidget):
         layout.addStretch()
 
     def _open_account(self, account_type: str) -> None:
+        currency = self.currency_box.currentData()
         try:
-            account = self.shell.service.open_account(self.shell.user.id, account_type)
+            account = self.shell.service.open_account(
+                self.shell.user.id, account_type, currency
+            )
         except BankError as error:
             self.banner.show_message(str(error), "error")
             return
         self.banner.show_message(
-            f"New {account.type_label.lower()} opened: {account.formatted_number}.", "success"
+            f"New {account.type_label.lower()} ({account.currency}) opened: {account.formatted_number}.",
+            "success",
         )
         self.shell.refresh()
 
     def _change_balance(self, kind: str, account_id: int) -> None:
-        user = self.shell.user
-        accounts = self.shell.service.get_accounts(user.id)
-        dialog = AmountDialog(self, self.shell.service, user.id, kind, accounts, account_id)
-        if dialog.exec():
-            self.banner.show_message(dialog.result_text, "success")
+        result = self.shell.open_amount_dialog(kind, account_id)
+        if result:
+            self.banner.show_message(result, "success")
         self.shell.refresh()
 
     def _transfer_from(self, account_id: int) -> None:
@@ -578,6 +648,7 @@ class AccountsPage(QWidget):
             badges.setSpacing(8)
             tone = "blue" if account.account_type == "Current" else "green"
             badges.addWidget(make_badge(account.type_label, tone))
+            badges.addWidget(make_badge(account.currency, "gray"))
             badges.addWidget(make_label(f"Opened {account.opened_on}", "MutedText"))
             badges.addStretch()
             left.addLayout(badges)
@@ -626,19 +697,21 @@ class TransferPage(QWidget):
         layout.addWidget(
             make_header(
                 "Send money",
-                "Move money between your accounts or send it to another MyBank customer.",
+                "Move money between your accounts or send it to another My Bank customer. "
+                "Different currencies convert automatically.",
             )
         )
 
         card = Card(margins=(24, 22, 24, 22), spacing=14)
-        card.setMaximumWidth(660)
+        card.setMaximumWidth(680)
 
         self.from_box = QComboBox()
-        self.from_box.currentIndexChanged.connect(self._rebuild_own_buttons)
+        self.from_box.currentIndexChanged.connect(self._on_from_changed)
         card.body.addWidget(Field("From account", self.from_box))
 
         self.to_edit = QLineEdit()
         self.to_edit.setPlaceholderText("16-digit account number")
+        self.to_edit.textChanged.connect(self._update_conversion_preview)
         card.body.addWidget(Field("To account", self.to_edit))
 
         own_line = QHBoxLayout()
@@ -655,11 +728,24 @@ class TransferPage(QWidget):
         row.setSpacing(12)
         self.amount = QLineEdit()
         self.amount.setPlaceholderText("0.00")
+        self._amount_field = Field("Amount", self.amount)
         self.note = QLineEdit()
         self.note.setPlaceholderText("Optional, for example: rent")
-        row.addWidget(Field("Amount (RON)", self.amount), 1)
+        row.addWidget(self._amount_field, 1)
         row.addWidget(Field("Note (optional)", self.note), 1)
         card.body.addLayout(row)
+
+        self.conversion_label = make_label("", "HintLabel", wrap=True)
+        card.body.addWidget(self.conversion_label)
+
+        self.schedule_edit = QLineEdit()
+        self.schedule_edit.setPlaceholderText("YYYY-MM-DD")
+        card.body.addWidget(
+            Field(
+                "Schedule for later (optional) - the money stays in your account until that date",
+                self.schedule_edit,
+            )
+        )
 
         self.banner = Banner()
         card.body.addWidget(self.banner)
@@ -670,6 +756,13 @@ class TransferPage(QWidget):
         card.body.addLayout(button_row)
 
         layout.addWidget(card)
+
+        scheduled_card = Card(margins=(24, 20, 24, 20), spacing=10)
+        scheduled_card.body.addWidget(make_label("Scheduled transfers", "SectionTitle"))
+        self._scheduled_box = QVBoxLayout()
+        self._scheduled_box.setSpacing(10)
+        scheduled_card.body.addLayout(self._scheduled_box)
+        layout.addWidget(scheduled_card)
         layout.addStretch()
 
         self.amount.returnPressed.connect(self._send)
@@ -677,6 +770,41 @@ class TransferPage(QWidget):
 
     def preset_from(self, account_id: int) -> None:
         self._preset_from = account_id
+
+    def _current_account(self):
+        user = self.shell.user
+        account_id = self.from_box.currentData()
+        if user is None or account_id is None:
+            return None
+        try:
+            return self.shell.service.get_account(user.id, account_id)
+        except BankError:
+            return None
+
+    def _on_from_changed(self) -> None:
+        self._rebuild_own_buttons()
+        self._update_amount_context()
+
+    def _update_amount_context(self) -> None:
+        account = self._current_account()
+        self._amount_field.label_widget.setText(
+            f"Amount ({account.currency})" if account else "Amount"
+        )
+        self._update_conversion_preview()
+
+    def _update_conversion_preview(self) -> None:
+        self.conversion_label.setText("")
+        source = self._current_account()
+        if source is None:
+            return
+        target = self.shell.service.find_account(self.to_edit.text())
+        if target is None or target.currency == source.currency:
+            return
+        rate = self.shell.service.get_exchange_rate(source.currency, target.currency)
+        self.conversion_label.setText(
+            f"1 {source.currency} = {rate:.4f} {target.currency}. "
+            f"The receiver gets the converted amount in {target.currency}."
+        )
 
     def _rebuild_own_buttons(self) -> None:
         clear_layout(self.own_row)
@@ -689,7 +817,7 @@ class TransferPage(QWidget):
         self.own_label.setVisible(bool(others))
         for account in others:
             button = small_button(
-                f"{account.account_type}  -  {account.last4}",
+                f"{account.account_type}  -  {account.last4}  ({account.currency})",
                 lambda checked=False, a=account: self.to_edit.setText(a.formatted_number),
             )
             self.own_row.addWidget(button)
@@ -700,20 +828,106 @@ class TransferPage(QWidget):
             return
         self.banner.clear()
         account_id = self.from_box.currentData()
+        source = self._current_account()
         to_text = self.to_edit.text()
         amount_text = self.amount.text()
+        schedule_text = self.schedule_edit.text().strip()
         try:
-            self.shell.service.transfer(user.id, account_id, to_text, amount_text, self.note.text())
+            if schedule_text:
+                self.shell.service.create_scheduled_transfer(
+                    user.id, account_id, to_text, amount_text, schedule_text, self.note.text()
+                )
+            else:
+                self.shell.service.transfer(
+                    user.id, account_id, to_text, amount_text, self.note.text()
+                )
         except BankError as error:
             self.banner.show_message(str(error), "error")
             return
         amount = parse_amount(amount_text)
-        target = _group_number("".join(to_text.split()))
+        currency = source.currency if source else DEFAULT_CURRENCY
+        target_number = _group_number("".join(to_text.split()))
+        target = self.shell.service.find_account(to_text)
         self.to_edit.clear()
         self.amount.clear()
         self.note.clear()
+        self.schedule_edit.clear()
         self.shell.refresh()
-        self.banner.show_message(f"Sent {format_money(cents(amount))} to account {target}.", "success")
+        if schedule_text:
+            message = (
+                f"Transfer of {format_money(cents(amount), currency=currency)} scheduled for "
+                f"{schedule_text}. The money stays in your account until then."
+            )
+        else:
+            message = (
+                f"Sent {format_money(cents(amount), currency=currency)} to account {target_number}."
+            )
+            if target is not None and target.currency != currency:
+                converted = self.shell.service.convert_amount(
+                    cents(amount), currency, target.currency
+                )
+                message += (
+                    f" The receiver gets {format_money(converted, currency=target.currency)}."
+                )
+        self.banner.show_message(message, "success")
+
+    def _refresh_scheduled(self) -> None:
+        clear_layout(self._scheduled_box)
+        user = self.shell.user
+        if user is None:
+            return
+        items = self.shell.service.list_scheduled_transfers(user.id)
+        if not items:
+            self._scheduled_box.addWidget(
+                make_label(
+                    "No scheduled transfers. Fill in a future date above to plan a transfer.",
+                    "EmptyState",
+                    wrap=True,
+                )
+            )
+            return
+        for index, item in enumerate(items):
+            if index:
+                self._scheduled_box.addWidget(separator())
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            left = QVBoxLayout()
+            left.setSpacing(3)
+            title_line = QHBoxLayout()
+            title_line.setSpacing(8)
+            amount = format_money(item["amount_cents"], currency=item["from_currency"])
+            title_line.addWidget(
+                make_label(f"{amount} to ...{item['to_account_number'][-4:]}", "AccountType")
+            )
+            tone = {"pending": "blue", "executed": "green", "failed": "red"}.get(item["status"], "gray")
+            title_line.addWidget(make_badge(item["status"].capitalize(), tone))
+            title_line.addStretch()
+            left.addLayout(title_line)
+            detail = f"For {item['schedule_date']} from ...{item['from_account_number'][-4:]}"
+            if item["note"]:
+                detail += f"  -  {item['note']}"
+            if item["status"] == "failed":
+                detail += "  -  Not enough money or the destination account was not found."
+            left.addWidget(make_label(detail, "MutedText", wrap=True))
+            row.addLayout(left, 1)
+            if item["status"] == "pending":
+                row.addWidget(
+                    danger_button(
+                        "Cancel",
+                        lambda checked=False, transfer_id=item["id"]: self._cancel_scheduled(transfer_id),
+                    )
+                )
+            self._scheduled_box.addLayout(row)
+
+    def _cancel_scheduled(self, transfer_id: int) -> None:
+        self.banner.clear()
+        try:
+            self.shell.service.cancel_scheduled_transfer(self.shell.user.id, transfer_id)
+        except BankError as error:
+            self.banner.show_message(str(error), "error")
+            return
+        self.shell.refresh()
+        self.banner.show_message("Scheduled transfer cancelled.", "success")
 
     def refresh(self) -> None:
         user = self.shell.user
@@ -731,12 +945,16 @@ class TransferPage(QWidget):
             self._preset_from = None
         self.from_box.blockSignals(False)
         self._rebuild_own_buttons()
+        self._update_amount_context()
+        self._refresh_scheduled()
 
     def reset(self) -> None:
         self.to_edit.clear()
         self.amount.clear()
         self.note.clear()
+        self.schedule_edit.clear()
         self.banner.clear()
+        self.conversion_label.setText("")
 
 
 # ------------------------------------------------------------------ deposits
@@ -754,11 +972,13 @@ class DepositsPage(QWidget):
             make_header("Term deposits", "Lock money for a fixed term and earn a fixed interest rate.")
         )
 
-        products_row = QHBoxLayout()
-        products_row.setSpacing(14)
-        for product in DEPOSIT_PRODUCTS:
-            products_row.addWidget(self._product_card(product), 1)
-        layout.addLayout(products_row)
+        products_grid = QGridLayout()
+        products_grid.setHorizontalSpacing(14)
+        products_grid.setVerticalSpacing(14)
+        for index, product in enumerate(DEPOSIT_PRODUCTS):
+            products_grid.addWidget(self._product_card(product), index // 4, index % 4)
+            products_grid.setColumnStretch(index % 4, 1)
+        layout.addLayout(products_grid)
 
         form_card = Card(margins=(24, 20, 24, 20), spacing=12)
         form_card.setMaximumWidth(760)
@@ -771,11 +991,19 @@ class DepositsPage(QWidget):
         for product in DEPOSIT_PRODUCTS:
             self.term_box.addItem(f"{product.label}  -  {product.formatted_rate} / year", product.months)
         self.amount = QLineEdit()
-        self.amount.setPlaceholderText(f"At least {DEPOSIT_PRODUCTS[0].formatted_minimum}")
+        self.amount.setPlaceholderText("0.00")
+        self._amount_field = Field("Amount", self.amount)
         row.addWidget(Field("From account", self.from_box), 4)
         row.addWidget(Field("Term", self.term_box), 2)
-        row.addWidget(Field("Amount (RON)", self.amount), 2)
+        row.addWidget(self._amount_field, 2)
         form_card.body.addLayout(row)
+        form_card.body.addWidget(
+            make_label(
+                "Minimums and interest are in the currency of the chosen account.",
+                "HintLabel",
+                wrap=True,
+            )
+        )
 
         self.preview = make_label("", "HintLabel", wrap=True)
         form_card.body.addWidget(self.preview)
@@ -799,6 +1027,7 @@ class DepositsPage(QWidget):
 
         self.amount.textChanged.connect(self._update_preview)
         self.term_box.currentIndexChanged.connect(self._update_preview)
+        self.from_box.currentIndexChanged.connect(self._on_from_changed)
         self._update_preview()
 
     def _product_card(self, product: DepositProduct) -> Card:
@@ -807,19 +1036,40 @@ class DepositsPage(QWidget):
         card.body.addWidget(make_label(product.formatted_rate, "RateValue"))
         card.body.addWidget(make_label("interest per year", "RateCaption"))
         card.body.addSpacing(8)
-        card.body.addWidget(make_label(f"Minimum {product.formatted_minimum}", "HintLabel"))
-        example = format_money(product.interest_cents(100000))
-        card.body.addWidget(make_label(f"1,000.00 RON earns {example}", "HintLabel", wrap=True))
+        card.body.addWidget(make_label(f"Minimum {product.min_amount:,.2f}", "HintLabel"))
+        example = from_cents(product.interest_cents(100000))
+        card.body.addWidget(
+            make_label(f"1,000 earns {example:,.2f} interest", "HintLabel", wrap=True)
+        )
         card.body.addStretch()
         return card
 
+    def _current_currency(self) -> str:
+        user = self.shell.user
+        account_id = self.from_box.currentData()
+        if user is not None and account_id is not None:
+            try:
+                return self.shell.service.get_account(user.id, account_id).currency
+            except BankError:
+                pass
+        return DEFAULT_CURRENCY
+
+    def _on_from_changed(self) -> None:
+        self._update_amount_context()
+
+    def _update_amount_context(self) -> None:
+        self._amount_field.label_widget.setText(f"Amount ({self._current_currency()})")
+        self._update_preview()
+
     def _update_preview(self) -> None:
         product = product_for(self.term_box.currentData())
+        currency = self._current_currency()
         try:
             amount = parse_amount(self.amount.text(), minimum=product.min_amount)
         except BankError:
             self.preview.setText(
-                f"Enter at least {product.formatted_minimum} to see the payout at maturity."
+                f"Enter at least {format_money(product.minimum_cents, currency=currency)} "
+                "to see the payout at maturity."
             )
             return
         principal = cents(amount)
@@ -827,8 +1077,10 @@ class DepositsPage(QWidget):
         interest = payout - principal
         maturity = add_months(date.today(), product.months)
         self.preview.setText(
-            f"At maturity on {_date_text(maturity)} you get {format_money(payout)}: "
-            f"your {format_money(principal)} plus {format_money(interest)} interest."
+            f"At maturity on {_date_text(maturity)} you get "
+            f"{format_money(payout, currency=currency)}: your "
+            f"{format_money(principal, currency=currency)} plus "
+            f"{format_money(interest, currency=currency)} interest."
         )
 
     def _open_deposit(self) -> None:
@@ -937,7 +1189,7 @@ class DepositsPage(QWidget):
                 right.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
             row.addLayout(right)
             self._list.addLayout(row)
-        self._update_preview()
+        self._update_amount_context()
 
     def reset(self) -> None:
         self.banner.clear()
@@ -967,12 +1219,17 @@ class ActivityPage(QWidget):
         top.setSpacing(8)
         top.addWidget(make_label("Transactions", "SectionTitle"))
         top.addStretch()
+        top.addWidget(small_button("Export CSV", self._export_csv))
+        top.addSpacing(8)
         top.addWidget(make_label("Show:", "HintLabel"))
         self.filter_box = QComboBox()
         self.filter_box.setMinimumWidth(250)
         self.filter_box.currentIndexChanged.connect(self._on_filter_changed)
         top.addWidget(self.filter_box)
         card.body.addLayout(top)
+
+        self.banner = Banner()
+        card.body.addWidget(self.banner)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["Date", "Account", "Description", "Amount", "Balance"])
@@ -1002,10 +1259,36 @@ class ActivityPage(QWidget):
     def _on_filter_changed(self) -> None:
         self.refresh()
 
+    def _export_csv(self) -> None:
+        user = self.shell.user
+        if user is None:
+            return
+        self.banner.clear()
+        account_id = self.filter_box.currentData()
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export activity",
+            str(Path.home() / "my-bank-activity.csv"),
+            "CSV files (*.csv)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        try:
+            text = self.shell.service.export_transactions_csv(user.id, account_id)
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+        except (BankError, OSError) as error:
+            self.banner.show_message(f"Could not export the file: {error}", "error")
+            return
+        self.banner.show_message(f"Activity exported to {path}.", "success")
+
     def refresh(self) -> None:
         user = self.shell.user
         if user is None:
             return
+        palette = PALETTES[self.shell.theme]
         service = self.shell.service
         accounts = service.get_accounts(user.id)
         selected = self.filter_box.currentData()
@@ -1034,7 +1317,8 @@ class ActivityPage(QWidget):
                 if column >= 3:
                     item.setTextAlignment(_RIGHT)
                 if column == 3:
-                    item.setForeground(QBrush(QColor("#15803D" if transaction.is_credit else "#B91C1C")))
+                    color = palette["positive" if transaction.is_credit else "negative"]
+                    item.setForeground(QBrush(QColor(color)))
                 self.table.setItem(row_index, column, item)
         has_rows = bool(rows)
         self.table.setVisible(has_rows)
@@ -1044,6 +1328,7 @@ class ActivityPage(QWidget):
 
     def reset(self) -> None:
         self.table.setRowCount(0)
+        self.banner.clear()
 
 
 # ------------------------------------------------------------------ profile
@@ -1081,6 +1366,9 @@ class ProfilePage(QWidget):
         details.body.addStretch()
         columns.addWidget(details, 1)
 
+        right_column = QVBoxLayout()
+        right_column.setSpacing(16)
+
         password_card = Card(margins=(24, 20, 24, 20), spacing=10)
         password_card.body.addWidget(make_label("Change password", "SectionTitle"))
         self.current_password = QLineEdit()
@@ -1109,7 +1397,30 @@ class ProfilePage(QWidget):
         button_row.addStretch()
         button_row.addWidget(primary_button("Update password", self._change_password))
         password_card.body.addLayout(button_row)
-        columns.addWidget(password_card, 1)
+        right_column.addWidget(password_card)
+
+        spending_card = Card(margins=(24, 20, 24, 20), spacing=10)
+        spending_card.body.addWidget(make_label("Daily spending limit", "SectionTitle"))
+        self.spending_label = make_label("", "MutedText", wrap=True)
+        spending_card.body.addWidget(self.spending_label)
+        self.limit_edit = QLineEdit()
+        self.limit_edit.setPlaceholderText("Limit in RON, for example 5000")
+        self.limit_edit.returnPressed.connect(self._update_limit)
+        spending_card.body.addWidget(Field("New limit (RON)", self.limit_edit))
+        spending_card.body.addWidget(
+            make_label(
+                "The limit applies to withdrawals and transfers. Other currencies count at "
+                "their RON value.",
+                "HintLabel",
+                wrap=True,
+            )
+        )
+        limit_row = QHBoxLayout()
+        limit_row.addStretch()
+        limit_row.addWidget(primary_button("Update limit", self._update_limit))
+        spending_card.body.addLayout(limit_row)
+        right_column.addWidget(spending_card)
+        columns.addLayout(right_column, 1)
 
         layout.addLayout(columns)
         layout.addStretch()
@@ -1136,6 +1447,23 @@ class ProfilePage(QWidget):
             "Password updated. Use the new password the next time you log in.", "success"
         )
 
+    def _update_limit(self) -> None:
+        user = self.shell.user
+        if user is None:
+            return
+        self.banner.clear()
+        try:
+            amount = parse_amount(self.limit_edit.text(), minimum=Decimal("0"))
+            self.shell.service.set_daily_spend_limit(user.id, cents(amount))
+        except BankError as error:
+            self.banner.show_message(str(error), "error")
+            return
+        self.limit_edit.clear()
+        self.refresh()
+        self.banner.show_message(
+            f"Daily spending limit updated to {format_money(cents(amount))}.", "success"
+        )
+
     def refresh(self) -> None:
         if self.shell.user is None:
             return
@@ -1145,9 +1473,16 @@ class ProfilePage(QWidget):
         self._detail_values["phone"].setText(user.phone)
         self._detail_values["cnp"].setText(user.masked_cnp)
         self._detail_values["member"].setText(user.member_since)
+        spending = self.shell.service.get_daily_spending(user.id)
+        self.spending_label.setText(
+            f"Spent today: {spending['spent']} of {spending['limit']}. "
+            f"You can still spend {spending['remaining']} today."
+        )
+        self.limit_edit.setPlaceholderText(f"Current limit: {spending['limit']}")
 
     def reset(self) -> None:
         self.current_password.clear()
         self.new_password.clear()
         self.confirm_password.clear()
+        self.limit_edit.clear()
         self.banner.clear()

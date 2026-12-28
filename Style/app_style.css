@@ -1,13 +1,15 @@
-/* My Bank - application theme */
+/* My Bank - application theme template.
+   Each double-brace token is replaced by App/theme.py with the colour for
+   the selected theme (light or dark). */
 
 * {
     font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif;
     font-size: 14px;
-    color: #0F172A;
+    color: {{text}};
 }
 
 QMainWindow, QWidget#Root, QWidget#AuthPage, QWidget#Content, QDialog#Dialog {
-    background-color: #F3F6FB;
+    background-color: {{bg}};
 }
 
 QScrollArea {
@@ -21,50 +23,50 @@ QScrollArea > QWidget > QWidget {
 /* ---------- Sidebar ---------- */
 
 QFrame#Sidebar {
-    background-color: #0E1B33;
+    background-color: {{sidebar}};
     border: none;
 }
 
 QLabel#BrandMark {
-    background-color: #2563EB;
-    color: #FFFFFF;
+    background-color: {{primary}};
+    color: {{on_primary}};
     border-radius: 10px;
     font-size: 17px;
     font-weight: 700;
 }
 
 QLabel#BrandName {
-    color: #FFFFFF;
+    color: {{on_primary}};
     font-size: 17px;
     font-weight: 700;
 }
 
 QLabel#BrandSub {
-    color: #8FA3C4;
+    color: {{sidebar_muted}};
     font-size: 11px;
 }
 
 QFrame#SidebarDivider {
-    background-color: #223454;
+    background-color: {{sidebar_divider}};
     border: none;
 }
 
 QLabel#Avatar {
-    background-color: #2563EB;
-    color: #FFFFFF;
+    background-color: {{primary}};
+    color: {{on_primary}};
     border-radius: 20px;
     font-size: 14px;
     font-weight: 700;
 }
 
 QLabel#UserChipName {
-    color: #FFFFFF;
+    color: {{on_primary}};
     font-size: 13px;
     font-weight: 600;
 }
 
 QLabel#UserChipEmail {
-    color: #8FA3C4;
+    color: {{sidebar_muted}};
     font-size: 11px;
 }
 
@@ -72,72 +74,72 @@ QPushButton#NavButton {
     background: transparent;
     border: none;
     border-radius: 8px;
-    color: #B9C6DE;
+    color: {{sidebar_text}};
     text-align: left;
     padding: 10px 14px;
     font-size: 14px;
     font-weight: 500;
 }
 QPushButton#NavButton:hover {
-    background-color: #1A2C4D;
-    color: #FFFFFF;
+    background-color: {{sidebar_hover}};
+    color: {{on_primary}};
 }
 QPushButton#NavButton:checked {
-    background-color: #2563EB;
-    color: #FFFFFF;
+    background-color: {{primary}};
+    color: {{on_primary}};
     font-weight: 600;
 }
 
 QPushButton#LogoutButton {
     background: transparent;
-    border: 1px solid #2A3D61;
+    border: 1px solid {{sidebar_border}};
     border-radius: 8px;
-    color: #B9C6DE;
+    color: {{sidebar_text}};
     text-align: left;
     padding: 9px 14px;
 }
 QPushButton#LogoutButton:hover {
-    background-color: #1A2C4D;
-    color: #FFFFFF;
-    border-color: #3B5380;
+    background-color: {{sidebar_hover}};
+    color: {{on_primary}};
+    border-color: {{sidebar_border_hover}};
 }
 
 /* ---------- Auth pages ---------- */
 
 QFrame#AuthBrand {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0B1B3B, stop:1 #1E40AF);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {{auth_from}}, stop:1 {{auth_to}});
     border: none;
 }
 
 QLabel#AuthBig {
-    color: #FFFFFF;
+    color: {{on_primary}};
     font-size: 32px;
     font-weight: 700;
 }
 
 QLabel#AuthText {
-    color: #C7D5F2;
+    color: {{auth_text}};
     font-size: 14px;
 }
 
 QLabel#AuthFeature {
-    color: #DCE7FB;
+    color: {{auth_feature}};
     font-size: 13px;
 }
 
 QLabel#AuthFoot {
-    color: #8FA3C4;
+    color: {{auth_foot}};
     font-size: 12px;
 }
 
 QLabel#AuthHeading {
-    color: #0F172A;
+    color: {{text}};
     font-size: 26px;
     font-weight: 700;
 }
 
 QLabel#AuthSub {
-    color: #64748B;
+    color: {{muted}};
     font-size: 13px;
 }
 
@@ -146,50 +148,50 @@ QLabel#AuthSub {
 QLabel#PageTitle {
     font-size: 24px;
     font-weight: 700;
-    color: #0F172A;
+    color: {{text}};
 }
 
 QLabel#PageSubtitle {
-    color: #64748B;
+    color: {{muted}};
     font-size: 13px;
 }
 
 QLabel#SectionTitle {
     font-size: 15px;
     font-weight: 600;
-    color: #0F172A;
+    color: {{text}};
 }
 
 QLabel#FieldLabel {
     font-size: 12px;
     font-weight: 600;
-    color: #334155;
+    color: {{label}};
 }
 
 QLabel#HintLabel {
     font-size: 12px;
-    color: #64748B;
+    color: {{muted}};
 }
 
 QLabel#MutedText {
     font-size: 13px;
-    color: #64748B;
+    color: {{muted}};
 }
 
 QLabel#RowCaption {
     font-size: 12px;
-    color: #64748B;
+    color: {{muted}};
     font-weight: 600;
 }
 
 QLabel#RowValue {
     font-size: 14px;
-    color: #0F172A;
+    color: {{text}};
     font-weight: 600;
 }
 
 QLabel#EmptyState {
-    color: #94A3B8;
+    color: {{soft}};
     font-size: 13px;
     padding: 10px 0;
 }
@@ -201,7 +203,7 @@ QLabel#AccountType {
 
 QLabel#AccountNumber {
     font-size: 13px;
-    color: #64748B;
+    color: {{muted}};
 }
 
 QLabel#Balance {
@@ -210,88 +212,71 @@ QLabel#Balance {
 }
 
 QLabel#AmountPositive {
-    color: #15803D;
+    color: {{positive}};
     font-weight: 600;
 }
 
 QLabel#AmountNegative {
-    color: #B91C1C;
+    color: {{negative}};
     font-weight: 600;
 }
 
 /* ---------- Cards ---------- */
 
 QFrame#Card {
-    background-color: #FFFFFF;
-    border: 1px solid #E2E8F0;
+    background-color: {{surface}};
+    border: 1px solid {{border}};
     border-radius: 14px;
 }
 
 QFrame#TotalCard {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1E3A8A, stop:1 #2563EB);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {{total_from}}, stop:1 {{total_to}});
     border: none;
     border-radius: 16px;
 }
 
 QLabel#TotalLabel {
-    color: #BFDBFE;
+    color: {{total_label}};
     font-size: 13px;
     font-weight: 600;
 }
 
 QLabel#TotalValue {
-    color: #FFFFFF;
+    color: {{on_primary}};
     font-size: 32px;
     font-weight: 700;
 }
 
 QLabel#TotalSub {
-    color: #C7D7FE;
+    color: {{total_sub}};
     font-size: 12px;
 }
 
 QLabel#MiniLabel {
-    color: #C7D7FE;
+    color: {{total_label}};
     font-size: 12px;
     font-weight: 600;
 }
 
 QLabel#MiniValue {
-    color: #FFFFFF;
+    color: {{on_primary}};
     font-size: 18px;
     font-weight: 700;
-}
-
-QLabel#StatLabel {
-    font-size: 12px;
-    font-weight: 600;
-    color: #64748B;
-}
-
-QLabel#StatValue {
-    font-size: 22px;
-    font-weight: 700;
-    color: #0F172A;
-}
-
-QLabel#StatSub {
-    font-size: 12px;
-    color: #64748B;
 }
 
 QLabel#RateValue {
     font-size: 28px;
     font-weight: 700;
-    color: #1D4ED8;
+    color: {{primary}};
 }
 
 QLabel#RateCaption {
     font-size: 12px;
-    color: #64748B;
+    color: {{muted}};
 }
 
 QFrame#Divider {
-    background-color: #EEF2F7;
+    background-color: {{divider}};
     border: none;
     max-height: 1px;
     min-height: 1px;
@@ -306,16 +291,20 @@ QLabel#Badge {
     font-weight: 700;
 }
 QLabel#Badge[tone="blue"] {
-    background-color: #DBEAFE;
-    color: #1D4ED8;
+    background-color: {{badge_blue_bg}};
+    color: {{badge_blue_text}};
 }
 QLabel#Badge[tone="green"] {
-    background-color: #DCFCE7;
-    color: #15803D;
+    background-color: {{badge_green_bg}};
+    color: {{badge_green_text}};
 }
 QLabel#Badge[tone="gray"] {
-    background-color: #E2E8F0;
-    color: #475569;
+    background-color: {{badge_gray_bg}};
+    color: {{badge_gray_text}};
+}
+QLabel#Badge[tone="red"] {
+    background-color: {{badge_red_bg}};
+    color: {{badge_red_text}};
 }
 
 QLabel#Banner {
@@ -325,99 +314,99 @@ QLabel#Banner {
     font-weight: 600;
 }
 QLabel#Banner[state="error"] {
-    background-color: #FEE2E2;
-    color: #B91C1C;
+    background-color: {{error_bg}};
+    color: {{error_text}};
 }
 QLabel#Banner[state="success"] {
-    background-color: #DCFCE7;
-    color: #15803D;
+    background-color: {{success_bg}};
+    color: {{success_text}};
 }
 QLabel#Banner[state="info"] {
-    background-color: #DBEAFE;
-    color: #1D4ED8;
+    background-color: {{info_bg}};
+    color: {{info_text}};
 }
 
 /* ---------- Buttons ---------- */
 
 QPushButton {
-    background-color: #2563EB;
-    color: #FFFFFF;
+    background-color: {{primary}};
+    color: {{on_primary}};
     border: none;
     border-radius: 8px;
     padding: 9px 16px;
     font-weight: 600;
 }
 QPushButton:hover {
-    background-color: #1D4ED8;
+    background-color: {{primary_hover}};
 }
 
 QPushButton#PrimaryButton {
-    background-color: #2563EB;
-    color: #FFFFFF;
+    background-color: {{primary}};
+    color: {{on_primary}};
     border: none;
     border-radius: 8px;
     padding: 11px 18px;
     font-weight: 600;
 }
 QPushButton#PrimaryButton:hover {
-    background-color: #1D4ED8;
+    background-color: {{primary_hover}};
 }
 QPushButton#PrimaryButton:pressed {
-    background-color: #1E40AF;
+    background-color: {{primary_pressed}};
 }
 QPushButton#PrimaryButton:disabled {
-    background-color: #93C5FD;
+    background-color: {{primary_disabled}};
 }
 
 QPushButton#SecondaryButton {
-    background-color: #FFFFFF;
-    color: #1E293B;
-    border: 1px solid #CBD5E1;
+    background-color: {{surface}};
+    color: {{secondary_text}};
+    border: 1px solid {{secondary_border}};
     border-radius: 8px;
     padding: 9px 16px;
     font-weight: 600;
 }
 QPushButton#SecondaryButton:hover {
-    background-color: #F1F5F9;
-    border-color: #94A3B8;
+    background-color: {{secondary_hover}};
+    border-color: {{secondary_hover_border}};
 }
 
 QPushButton#SmallButton {
-    background-color: #F1F5F9;
-    color: #1E293B;
-    border: 1px solid #E2E8F0;
+    background-color: {{subtle}};
+    color: {{secondary_text}};
+    border: 1px solid {{border}};
     border-radius: 7px;
     padding: 6px 12px;
     font-size: 13px;
     font-weight: 600;
 }
 QPushButton#SmallButton:hover {
-    background-color: #E2E8F0;
+    background-color: {{subtle_hover}};
 }
 
 QPushButton#DangerButton {
-    background-color: #FEF2F2;
-    color: #B91C1C;
-    border: 1px solid #FECACA;
+    background-color: {{danger_bg}};
+    color: {{danger_text}};
+    border: 1px solid {{danger_border}};
     border-radius: 7px;
     padding: 6px 12px;
     font-size: 13px;
     font-weight: 600;
 }
 QPushButton#DangerButton:hover {
-    background-color: #FEE2E2;
-    border-color: #FCA5A5;
+    background-color: {{danger_hover_bg}};
+    border-color: {{danger_hover_border}};
 }
 
 QPushButton#LinkButton {
     background: transparent;
     border: none;
-    color: #2563EB;
+    color: {{primary}};
     font-weight: 600;
     padding: 4px;
 }
 QPushButton#LinkButton:hover {
-    color: #1D4ED8;
+    color: {{primary_hover}};
     background: transparent;
     text-decoration: underline;
 }
@@ -425,20 +414,20 @@ QPushButton#LinkButton:hover {
 /* ---------- Inputs ---------- */
 
 QLineEdit, QComboBox {
-    background-color: #FFFFFF;
-    border: 1px solid #CBD5E1;
+    background-color: {{surface}};
+    border: 1px solid {{border_strong}};
     border-radius: 8px;
     padding: 9px 12px;
     min-height: 20px;
-    selection-background-color: #BFDBFE;
-    selection-color: #0F172A;
+    selection-background-color: {{selection_bg}};
+    selection-color: {{text}};
 }
 QLineEdit:focus, QComboBox:focus {
-    border: 1px solid #2563EB;
+    border: 1px solid {{primary}};
 }
 QLineEdit:disabled, QComboBox:disabled {
-    background-color: #F1F5F9;
-    color: #94A3B8;
+    background-color: {{input_disabled}};
+    color: {{disabled_text}};
 }
 QComboBox::drop-down {
     subcontrol-origin: padding;
@@ -447,49 +436,49 @@ QComboBox::drop-down {
     border: none;
 }
 QComboBox QAbstractItemView {
-    background-color: #FFFFFF;
-    border: 1px solid #CBD5E1;
+    background-color: {{surface}};
+    border: 1px solid {{border_strong}};
     outline: 0;
     padding: 4px;
-    selection-background-color: #DBEAFE;
-    selection-color: #0F172A;
+    selection-background-color: {{badge_blue_bg}};
+    selection-color: {{text}};
 }
 
 /* ---------- Tables ---------- */
 
 QTableWidget {
-    background-color: #FFFFFF;
+    background-color: {{surface}};
     border: none;
     gridline-color: transparent;
     outline: 0;
     selection-background-color: transparent;
-    selection-color: #0F172A;
+    selection-color: {{text}};
 }
 QHeaderView::section {
-    background-color: #F8FAFC;
-    color: #64748B;
+    background-color: {{table_header}};
+    color: {{muted}};
     font-size: 11px;
     font-weight: 700;
     border: none;
-    border-bottom: 1px solid #E2E8F0;
+    border-bottom: 1px solid {{border}};
     padding: 8px 6px;
     text-align: left;
 }
 QTableWidget::item {
     padding: 8px 6px;
-    border-bottom: 1px solid #F1F5F9;
+    border-bottom: 1px solid {{table_line}};
 }
 
 /* ---------- Dialogs ---------- */
 
 QDialog#Dialog {
-    background-color: #FFFFFF;
+    background-color: {{surface}};
 }
 
 QLabel#DialogTitle {
     font-size: 20px;
     font-weight: 700;
-    color: #0F172A;
+    color: {{text}};
 }
 
 /* ---------- Scrollbars ---------- */
@@ -500,12 +489,12 @@ QScrollBar:vertical {
     margin: 2px;
 }
 QScrollBar::handle:vertical {
-    background: #CBD5E1;
+    background: {{scrollbar}};
     border-radius: 4px;
     min-height: 30px;
 }
 QScrollBar::handle:vertical:hover {
-    background: #94A3B8;
+    background: {{scrollbar_hover}};
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;

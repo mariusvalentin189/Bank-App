@@ -1,22 +1,20 @@
 """Application window: switches between the login pages and the bank shell."""
 
 import sys
-from pathlib import Path
 
 from PyQt6.QtWidgets import QApplication, QMainWindow, QStackedWidget
 
 from Core.bank_service import BankService
-from Core.money import format_money
 from Databases.database_manager import DatabaseManager
 from .auth_pages import LoginPage, RegisterPage
 from .shell import BankShell
+from .theme import DEFAULT_THEME, THEMES, load_stylesheet, toggle_label
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-STYLESHEET_PATH = PROJECT_ROOT / "Style" / "app_style.css"
+THEME_SETTING = "theme"
 
 
 class UserApplication(QMainWindow):
-    def __init__(self, db_path=None):
+    def __init__(self, db_path=None, theme: str | None = None):
         super().__init__()
         self.setWindowTitle("My Bank")
         self.setMinimumSize(1080, 700)
@@ -24,6 +22,8 @@ class UserApplication(QMainWindow):
 
         self.database = DatabaseManager(db_path)
         self.service = BankService(self.database)
+        saved = theme or self.database.get_setting(THEME_SETTING, DEFAULT_THEME)
+        self.theme = saved if saved in THEMES else DEFAULT_THEME
 
         self.stack = QStackedWidget()
         self.auth_stack = QStackedWidget()
@@ -32,12 +32,29 @@ class UserApplication(QMainWindow):
         self.auth_stack.addWidget(self.login_page)
         self.auth_stack.addWidget(self.register_page)
 
-        self.shell = BankShell(self.service, self.logout)
+        self.shell = BankShell(self.service, self.logout, self.toggle_theme)
         self.stack.addWidget(self.auth_stack)
         self.stack.addWidget(self.shell)
         self.setCentralWidget(self.stack)
 
+        self._apply_theme()
         self.show_login()
+
+    def _apply_theme(self) -> None:
+        app = QApplication.instance()
+        # Re-applying the stylesheet is slow, so only do it when the theme changed.
+        if app is not None and app.property("bank_theme") != self.theme:
+            app.setStyleSheet(load_stylesheet(self.theme))
+            app.setProperty("bank_theme", self.theme)
+        label = toggle_label(self.theme)
+        self.login_page.theme_button.setText(label)
+        self.register_page.theme_button.setText(label)
+        self.shell.set_theme(self.theme, label)
+
+    def toggle_theme(self) -> None:
+        self.theme = "dark" if self.theme == "light" else "light"
+        self.database.set_setting(THEME_SETTING, self.theme)
+        self._apply_theme()
 
     def show_login(self, email: str = "", message: str | None = None, state: str = "info") -> None:
         self.login_page.reset(email=email, message=message, state=state)
@@ -49,16 +66,7 @@ class UserApplication(QMainWindow):
         self.auth_stack.setCurrentWidget(self.register_page)
 
     def login_succeeded(self, user, notice: str | None = None) -> None:
-        settled = self.service.settle_term_deposits(user.id)
-        messages = []
-        if notice:
-            messages.append(notice)
-        if settled:
-            total = sum(deposit.expected_payout_cents for deposit in settled)
-            messages.append(
-                f"A term deposit matured and {format_money(total)} was paid into your account."
-            )
-        self.shell.set_user(user, notice=(" ".join(messages), "success") if messages else None)
+        self.shell.set_user(user, notice=notice)
         self.stack.setCurrentWidget(self.shell)
 
     def logout(self) -> None:
@@ -72,11 +80,6 @@ class UserApplication(QMainWindow):
 
 def open_app(db_path=None) -> None:
     app = QApplication(sys.argv)
-    app.setStyleSheet(load_stylesheet(STYLESHEET_PATH))
     window = UserApplication(db_path)
     window.show()
     sys.exit(app.exec())
-
-
-def load_stylesheet(path: str | Path = STYLESHEET_PATH) -> str:
-    return Path(path).read_text(encoding="utf-8")

@@ -1,4 +1,4 @@
-"""Password hashing and account number generation."""
+"""Password hashing, recovery-code hashing, and account number generation."""
 
 import hashlib
 import hmac
@@ -27,6 +27,11 @@ def verify_password(password: str, stored: str) -> bool:
     except (AttributeError, ValueError, TypeError):
         return False
     return hmac.compare_digest(digest.hex(), digest_hex)
+
+
+def hash_recovery_code(code: str) -> str:
+    """Hash a recovery code for storage. The code is random, so SHA-256 is enough."""
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
 
 def generate_account_number(existing: set[str]) -> str:
