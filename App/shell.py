@@ -1,14 +1,15 @@
 """The signed-in part of My Bank: sidebar plus all banking pages.
 
-Possible future work: a dark theme and keyboard shortcuts. See ROADMAP.md.
+Keyboard shortcuts: Ctrl+1 to Ctrl+6 open the sidebar pages, Ctrl+D deposit,
+Ctrl+Shift+W withdraw, Ctrl+E export Activity, and Ctrl+L log out.
 """
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QBrush, QColor
+from PyQt6.QtGui import QBrush, QColor, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -228,6 +229,7 @@ class BankShell(QWidget):
             self.pages.addWidget(self._scroll(page))
         content_layout.addWidget(self.pages)
         layout.addWidget(content, 1)
+        self.shortcut_map = self._build_shortcuts()
 
     # ----------------------------------------------------------------- setup
 
@@ -285,6 +287,7 @@ class BankShell(QWidget):
             button.setObjectName("NavButton")
             button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(f"{label} (Ctrl+{index + 1})")
             self.nav_group.addButton(button, index)
             button.clicked.connect(lambda checked=False, i=index: self.go_to(i))
             self.nav_buttons.append(button)
@@ -292,9 +295,12 @@ class BankShell(QWidget):
 
         layout.addStretch()
         self.theme_button = make_sidebar_button(toggle_label(self.theme), self._on_toggle_theme)
+        self.theme_button.setToolTip("Switch between light and dark (Ctrl+Shift+M)")
         layout.addWidget(self.theme_button)
         layout.addSpacing(6)
-        layout.addWidget(make_sidebar_button("Log out", self._logout))
+        logout_button = make_sidebar_button("Log out", self._logout)
+        logout_button.setToolTip("Log out (Ctrl+L)")
+        layout.addWidget(logout_button)
         return sidebar
 
     def _scroll(self, page: QWidget) -> QScrollArea:
@@ -304,6 +310,45 @@ class BankShell(QWidget):
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         area.setWidget(page)
         return area
+
+    # --------------------------------------------------------------- shortcuts
+
+    def _build_shortcuts(self) -> dict:
+        """Keyboard shortcuts that work while the bank pages are shown."""
+        bindings = [
+            ("Ctrl+1", lambda: self.go_to(PAGE_OVERVIEW)),
+            ("Ctrl+2", lambda: self.go_to(PAGE_ACCOUNTS)),
+            ("Ctrl+3", lambda: self.go_to(PAGE_TRANSFER)),
+            ("Ctrl+4", lambda: self.go_to(PAGE_DEPOSITS)),
+            ("Ctrl+5", lambda: self.go_to(PAGE_ACTIVITY)),
+            ("Ctrl+6", lambda: self.go_to(PAGE_PROFILE)),
+            ("Ctrl+D", lambda: self._shortcut_change_balance("deposit")),
+            ("Ctrl+Shift+W", lambda: self._shortcut_change_balance("withdraw")),
+            ("Ctrl+E", self._shortcut_export),
+            ("Ctrl+L", self._logout),
+        ]
+        shortcuts = {}
+        for sequence, handler in bindings:
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(handler)
+            shortcuts[sequence] = shortcut
+        return shortcuts
+
+    def _shortcut_change_balance(self, kind: str) -> None:
+        if self.user is None:
+            return
+        result = self.open_amount_dialog(kind)
+        if result:
+            page = self._page_widgets[self.pages.currentIndex()]
+            self.refresh()
+            page.banner.show_message(result, "success")
+
+    def _shortcut_export(self) -> None:
+        if self.user is None:
+            return
+        self.go_to(PAGE_ACTIVITY)
+        self.activity_page._export_csv()
 
     # -------------------------------------------------------------- navigation
 
@@ -370,6 +415,13 @@ class BankShell(QWidget):
             )
             notices.append(
                 f"A term deposit matured and {format_money(total)} was paid into your account."
+            )
+        for credited in self.service.apply_account_interest(self.user.id):
+            account = credited["account"]
+            amount_text = format_money(credited["interest_cents"], currency=account.currency)
+            notices.append(
+                f"Interest of {amount_text} was added to your "
+                f"{account.type_label.lower()} (...{account.last4})."
             )
         for transfer in self.service.execute_scheduled_transfers(self.user.id):
             amount = format_money(transfer["amount_cents"], currency=transfer["from_currency"])
@@ -653,6 +705,11 @@ class AccountsPage(QWidget):
             badges.addStretch()
             left.addLayout(badges)
             left.addWidget(make_label(account.formatted_number, "AccountNumber"))
+            left.addWidget(
+                make_label(
+                    f"Earns {account.formatted_interest_rate} per year, paid monthly", "MutedText"
+                )
+            )
             top.addLayout(left)
             top.addStretch()
 
@@ -738,11 +795,20 @@ class TransferPage(QWidget):
         self.conversion_label = make_label("", "HintLabel", wrap=True)
         card.body.addWidget(self.conversion_label)
 
+        rates_row = QHBoxLayout()
+        rates_row.setSpacing(8)
+        self.rates_label = make_label("", "HintLabel", wrap=True)
+        rates_row.addWidget(self.rates_label, 1)
+        refresh_button = small_button("Refresh rates", self._refresh_rates)
+        refresh_button.setToolTip("Get live rates from the Frankfurter API (European Central Bank data)")
+        rates_row.addWidget(refresh_button)
+        card.body.addLayout(rates_row)
+
         self.schedule_edit = QLineEdit()
         self.schedule_edit.setPlaceholderText("YYYY-MM-DD")
         card.body.addWidget(
             Field(
-                "Schedule for later (optional) - the money stays in your account until that date",
+                "Schedule for later (optional) - the money is set aside until that date",
                 self.schedule_edit,
             )
         )
@@ -806,6 +872,34 @@ class TransferPage(QWidget):
             f"The receiver gets the converted amount in {target.currency}."
         )
 
+    def _update_rates_label(self) -> None:
+        updated_at = self.shell.service.get_rates_updated_at()
+        if not updated_at:
+            self.rates_label.setText("Using built-in demo exchange rates.")
+            return
+        try:
+            when = datetime.fromisoformat(updated_at)
+        except ValueError:
+            self.rates_label.setText("Exchange rates are saved.")
+            return
+        self.rates_label.setText(f"Exchange rates updated on {_date_text(when.date())}.")
+
+    def _refresh_rates(self) -> None:
+        if self.shell.user is None:
+            return
+        self.banner.clear()
+        try:
+            rate_date = self.shell.service.refresh_exchange_rates()
+        except BankError as error:
+            self.banner.show_message(str(error), "error")
+            return
+        try:
+            shown = _date_text(date.fromisoformat(rate_date))
+        except ValueError:
+            shown = rate_date
+        self.shell.refresh()
+        self.banner.show_message(f"Live exchange rates updated for {shown}.", "success")
+
     def _rebuild_own_buttons(self) -> None:
         clear_layout(self.own_row)
         user = self.shell.user
@@ -856,7 +950,7 @@ class TransferPage(QWidget):
         if schedule_text:
             message = (
                 f"Transfer of {format_money(cents(amount), currency=currency)} scheduled for "
-                f"{schedule_text}. The money stays in your account until then."
+                f"{schedule_text}. The money is set aside until then."
             )
         else:
             message = (
@@ -880,7 +974,8 @@ class TransferPage(QWidget):
         if not items:
             self._scheduled_box.addWidget(
                 make_label(
-                    "No scheduled transfers. Fill in a future date above to plan a transfer.",
+                    "No scheduled transfers. Fill in a future date above to plan a transfer. "
+                    "The money is set aside until that date.",
                     "EmptyState",
                     wrap=True,
                 )
@@ -907,7 +1002,9 @@ class TransferPage(QWidget):
             if item["note"]:
                 detail += f"  -  {item['note']}"
             if item["status"] == "failed":
-                detail += "  -  Not enough money or the destination account was not found."
+                detail += (
+                    "  -  The destination account was not found. The money was returned to your account."
+                )
             left.addWidget(make_label(detail, "MutedText", wrap=True))
             row.addLayout(left, 1)
             if item["status"] == "pending":
@@ -927,7 +1024,9 @@ class TransferPage(QWidget):
             self.banner.show_message(str(error), "error")
             return
         self.shell.refresh()
-        self.banner.show_message("Scheduled transfer cancelled.", "success")
+        self.banner.show_message(
+            "Scheduled transfer cancelled. The money was returned to your account.", "success"
+        )
 
     def refresh(self) -> None:
         user = self.shell.user
@@ -945,6 +1044,7 @@ class TransferPage(QWidget):
             self._preset_from = None
         self.from_box.blockSignals(False)
         self._rebuild_own_buttons()
+        self._update_rates_label()
         self._update_amount_context()
         self._refresh_scheduled()
 
@@ -1219,6 +1319,7 @@ class ActivityPage(QWidget):
         top.setSpacing(8)
         top.addWidget(make_label("Transactions", "SectionTitle"))
         top.addStretch()
+        top.addWidget(small_button("Import CSV", self._import_csv))
         top.addWidget(small_button("Export CSV", self._export_csv))
         top.addSpacing(8)
         top.addWidget(make_label("Show:", "HintLabel"))
@@ -1254,10 +1355,106 @@ class ActivityPage(QWidget):
         )
         card.body.addWidget(self.empty)
         layout.addWidget(card)
+
+        summary_card = Card(margins=(20, 18, 20, 18), spacing=10)
+        summary_top = QHBoxLayout()
+        summary_top.setSpacing(8)
+        summary_top.addWidget(make_label("Monthly summary", "SectionTitle"))
+        summary_top.addStretch()
+        summary_top.addWidget(make_label("Month:", "HintLabel"))
+        self.month_box = QComboBox()
+        self.month_box.setMinimumWidth(170)
+        today = date.today()
+        for offset in range(11, -1, -1):
+            month_start = add_months(date(today.year, today.month, 1), -offset)
+            self.month_box.addItem(
+                month_start.strftime("%B %Y"), f"{month_start.year:04d}-{month_start.month:02d}"
+            )
+        self.month_box.setCurrentIndex(self.month_box.count() - 1)  # current month first
+        self.month_box.currentIndexChanged.connect(self._refresh_summary)
+        summary_top.addWidget(self.month_box)
+        summary_card.body.addLayout(summary_top)
+        self._summary_box = QVBoxLayout()
+        self._summary_box.setSpacing(8)
+        summary_card.body.addLayout(self._summary_box)
+        layout.addWidget(summary_card)
         layout.addStretch()
 
     def _on_filter_changed(self) -> None:
         self.refresh()
+
+    def _refresh_summary(self) -> None:
+        user = self.shell.user
+        if user is None:
+            return
+        clear_layout(self._summary_box)
+        value = self.month_box.currentData()
+        if not value:
+            return
+        year, month = (int(part) for part in value.split("-"))
+        rows = self.shell.service.monthly_summary(user.id, year, month)
+        if not rows:
+            self._summary_box.addWidget(
+                make_label("No transactions in this month.", "EmptyState", wrap=True)
+            )
+            return
+        for row in rows:
+            line = QHBoxLayout()
+            line.setSpacing(10)
+            line.addWidget(make_badge(row.currency, "gray"))
+            word = "transaction" if row.count == 1 else "transactions"
+            line.addWidget(
+                make_label(
+                    f"Money in {row.formatted_in}   -   Money out {row.formatted_out}   -   "
+                    f"Net {row.formatted_net}   ({row.count} {word})",
+                    "MutedText",
+                    wrap=True,
+                ),
+                1,
+            )
+            self._summary_box.addLayout(line)
+
+    def _import_csv(self) -> None:
+        user = self.shell.user
+        if user is None:
+            return
+        self.banner.clear()
+        if self.filter_box.currentData() is None:
+            self.banner.show_message(
+                "Choose one account in the Show list before you import a CSV file.", "error"
+            )
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import activity", str(Path.home()), "CSV files (*.csv)"
+        )
+        if path:
+            self._import_csv_file(path)
+
+    def _import_csv_file(self, path) -> None:
+        user = self.shell.user
+        if user is None:
+            return
+        self.banner.clear()
+        account_id = self.filter_box.currentData()
+        if account_id is None:
+            self.banner.show_message(
+                "Choose one account in the Show list before you import a CSV file.", "error"
+            )
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as handle:
+                text = handle.read()
+            count = self.shell.service.import_transactions_csv(user.id, account_id, text)
+        except (BankError, OSError) as error:
+            self.banner.show_message(f"Could not import the file: {error}", "error")
+            return
+        account = self.shell.service.get_account(user.id, account_id)
+        self.shell.refresh()
+        word = "transaction" if count == 1 else "transactions"
+        self.banner.show_message(
+            f"Imported {count} {word} into your {account.type_label} (...{account.last4}).",
+            "success",
+        )
 
     def _export_csv(self) -> None:
         user = self.shell.user
@@ -1324,11 +1521,13 @@ class ActivityPage(QWidget):
         self.table.setVisible(has_rows)
         self.empty.setVisible(not has_rows)
         if has_rows:
-            self.table.setFixedHeight(min(430, 40 * len(rows) + 38))
+            self.table.setFixedHeight(min(330, 40 * len(rows) + 38))
+        self._refresh_summary()
 
     def reset(self) -> None:
         self.table.setRowCount(0)
         self.banner.clear()
+        clear_layout(self._summary_box)
 
 
 # ------------------------------------------------------------------ profile

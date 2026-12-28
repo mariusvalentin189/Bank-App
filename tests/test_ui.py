@@ -10,6 +10,7 @@ import os
 import tempfile
 import unittest
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -18,12 +19,14 @@ if os.name == "nt" and os.path.isdir(r"C:\Windows\Fonts"):
     os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
 
 from PyQt6.QtCore import QCoreApplication, QEvent
-from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 from App.auth_pages import ResetPasswordDialog
 from App.shell import AmountDialog
 from App.theme import PALETTES
 from App.user_application import UserApplication
+from Core.bank_service import add_months
+from Core.errors import ValidationError
 
 
 def _find_visible_button(root, text, startswith=False):
@@ -213,14 +216,17 @@ class ShellButtonTests(OffscreenUITestCase):
         transfer.schedule_edit.setText(tomorrow)
         self.click(transfer, "Send money")
         self.assertIn(f"scheduled for {tomorrow}", transfer.banner.text())
-        self.assertEqual(self.service.get_account(user.id, current.id).balance_cents, 50000)
+        # The money is set aside at once.
+        self.assertEqual(self.service.get_account(user.id, current.id).balance_cents, 40000)
         items = self.service.list_scheduled_transfers(user.id)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["status"], "pending")
 
         self.click(transfer, "Cancel")
         self.assertIn("cancelled", transfer.banner.text())
+        self.assertIn("returned to your account", transfer.banner.text())
         self.assertEqual(self.service.list_scheduled_transfers(user.id)[0]["status"], "cancelled")
+        self.assertEqual(self.service.get_account(user.id, current.id).balance_cents, 50000)
 
         # Create one for tomorrow, move the date to today, then open a page:
         # the scheduled transfer must run automatically on refresh.
@@ -336,7 +342,9 @@ class RecoveryDialogTests(OffscreenUITestCase):
     def test_reset_password_dialog_flow(self):
         self.register_via_form()
         self.click(self.shell, "Log out")
-        dialog = ResetPasswordDialog(self.window.login_page, self.service, "ion@example.com")
+        dialog = ResetPasswordDialog(
+            self.window.login_page, self.service, "ion@example.com", deliver_code=None
+        )
         dialog.show()
         self.app.processEvents()
         try:
@@ -361,11 +369,83 @@ class RecoveryDialogTests(OffscreenUITestCase):
         self.assertIs(self.window.stack.currentWidget(), self.shell)
 
     def test_unknown_email_shows_generic_message(self):
-        dialog = ResetPasswordDialog(self.window.login_page, self.service, "nobody@example.com")
+        dialog = ResetPasswordDialog(
+            self.window.login_page, self.service, "nobody@example.com", deliver_code=None
+        )
         dialog.show()
         self.app.processEvents()
         try:
             self.click(dialog, "Send code")
+            self.assertIn("If an account exists", dialog.banner.text())
+            self.assertNotIn("Recovery code", dialog.banner.text())
+        finally:
+            dialog.close()
+
+    def test_code_can_be_sent_by_email(self):
+        self.register_via_form()
+        self.click(self.shell, "Log out")
+        sent = {}
+
+        def deliver(to_email, code):
+            sent["to"] = to_email
+            sent["code"] = code
+
+        dialog = ResetPasswordDialog(
+            self.window.login_page, self.service, "ion@example.com", deliver_code=deliver
+        )
+        dialog.show()
+        self.app.processEvents()
+        try:
+            self.click(dialog, "Send code")
+            self.assertEqual(sent["to"], "ion@example.com")
+            self.assertRegex(sent["code"], r"^[A-Za-z0-9_-]{16,}$")
+            self.assertIn("sent by email", dialog.banner.text())
+            self.assertNotIn(sent["code"], dialog.banner.text())
+            dialog.code.setText(sent["code"])
+            dialog.new_password.setText("newpass99")
+            dialog.confirm_password.setText("newpass99")
+            self.click(dialog, "Reset password")
+            self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
+        finally:
+            dialog.close()
+        self.window.login_page.email.setText("ion@example.com")
+        self.window.login_page.password.setText("newpass99")
+        self.click(self.window.login_page, "Log in")
+        self.assertIs(self.window.stack.currentWidget(), self.shell)
+
+    def test_email_failure_shows_the_code_instead(self):
+        self.register_via_form()
+        self.click(self.shell, "Log out")
+
+        def broken(to_email, code):
+            raise ValidationError("The email server did not accept the message (bad login).")
+
+        dialog = ResetPasswordDialog(
+            self.window.login_page, self.service, "ion@example.com", deliver_code=broken
+        )
+        dialog.show()
+        self.app.processEvents()
+        try:
+            self.click(dialog, "Send code")
+            text = dialog.banner.text()
+            self.assertIn("did not accept the message", text)
+            self.assertIn("Recovery code (shown here instead): ", text)
+            self.assertEqual(dialog.banner.property("state"), "error")
+            self.assertRegex(text.rsplit(": ", 1)[-1], r"^[A-Za-z0-9_-]{16,}$")
+        finally:
+            dialog.close()
+
+    def test_unknown_email_sends_no_email(self):
+        called = []
+        dialog = ResetPasswordDialog(
+            self.window.login_page, self.service, "nobody@example.com",
+            deliver_code=lambda to_email, code: called.append(to_email),
+        )
+        dialog.show()
+        self.app.processEvents()
+        try:
+            self.click(dialog, "Send code")
+            self.assertEqual(called, [])
             self.assertIn("If an account exists", dialog.banner.text())
             self.assertNotIn("Recovery code", dialog.banner.text())
         finally:
@@ -406,6 +486,187 @@ class ThemeTests(OffscreenUITestCase):
         self.assertEqual(self.window.theme, "light")
         self.assertEqual(self.window.database.get_setting("theme"), "light")
         self.assertIn(PALETTES["light"]["bg"], self.app.styleSheet())
+
+
+class NewFeatureButtonTests(OffscreenUITestCase):
+    def test_accounts_page_shows_interest_rates(self):
+        user = self.register_via_form()
+        self.service.open_account(user.id, "Savings")
+        self.nav_to(1)
+        texts = [label.text() for label in self.shell.accounts_page.findChildren(QLabel)]
+        self.assertIn("Earns 0.50% per year, paid monthly", texts)
+        self.assertIn("Earns 2.00% per year, paid monthly", texts)
+
+    def test_account_interest_is_paid_on_refresh(self):
+        user = self.register_via_form()
+        savings = self.service.open_account(user.id, "Savings")
+        self.service.deposit(user.id, savings.id, "1200")
+        old_date = add_months(date.today(), -1).isoformat()
+        with self.window.database.transaction() as conn:
+            conn.execute(
+                "UPDATE accounts SET last_interest_date = ? WHERE id = ?", (old_date, savings.id)
+            )
+        self.nav_to(0)
+        # 1200 * 2.00% / 12 = 2.00 RON
+        self.assertEqual(self.service.get_account(user.id, savings.id).balance_cents, 120200)
+        self.assertIn(
+            "Interest of 2.00 RON was added to your savings account",
+            self.shell.overview_page.banner.text(),
+        )
+
+    def test_refresh_rates_button_updates_preview(self):
+        user = self.register_via_form()
+        ron = self.service.get_accounts(user.id)[0]
+        self.service.open_account(user.id, "Savings", "EUR")
+        self.service.deposit(user.id, ron.id, "1000")
+        self.service._rate_fetcher = lambda: (
+            {"RON": Decimal("1"), "EUR": Decimal("0.2"), "USD": Decimal("0.25")}, "2026-12-28"
+        )
+        self.nav_to(2)
+        transfer = self.shell.transfer_page
+        self.click(transfer, "Savings", startswith=True)
+        transfer.amount.setText("100")
+        self.assertIn("1 RON = 0.2015 EUR", transfer.conversion_label.text())
+        self.assertIn("Exchange rates updated on 27 Dec 2026", transfer.rates_label.text())
+
+        self.click(transfer, "Refresh rates")
+        self.assertIn("Live exchange rates updated for 28 Dec 2026", transfer.banner.text())
+        self.assertIn("1 RON = 0.2000 EUR", transfer.conversion_label.text())
+        self.assertIn("updated on 28 Dec 2026", transfer.rates_label.text())
+
+    def test_refresh_rates_shows_an_error_when_offline(self):
+        self.register_via_form()
+
+        def broken():
+            raise OSError("offline")
+
+        self.service._rate_fetcher = broken
+        self.nav_to(2)
+        transfer = self.shell.transfer_page
+        self.click(transfer, "Refresh rates")
+        self.assertIn("Could not fetch live exchange rates", transfer.banner.text())
+        self.assertEqual(transfer.banner.property("state"), "error")
+
+    def test_activity_import_csv_button(self):
+        user = self.register_via_form()
+        account = self.service.get_accounts(user.id)[0]
+        self.service.deposit(user.id, account.id, "100")
+        source = Path(self._tmp.name) / "import.csv"
+        source.write_text(
+            "Date,Description,Amount\n2026-12-01,Salary,500\n2026-12-02,Rent,-120.50\n",
+            encoding="utf-8",
+        )
+        self.nav_to(4)
+        activity = self.shell.activity_page
+        self.click(activity, "Import CSV")
+        self.assertIn("Choose one account", activity.banner.text())
+
+        activity.filter_box.setCurrentIndex(activity.filter_box.findData(account.id))
+        self.app.processEvents()
+        with mock.patch(
+            "App.shell.QFileDialog.getOpenFileName",
+            return_value=(str(source), "CSV files (*.csv)"),
+        ):
+            self.click(activity, "Import CSV")
+        self.assertIn("Imported 2 transactions into your Current account", activity.banner.text())
+        self.assertEqual(self.service.get_account(user.id, account.id).balance_cents, 47950)
+        descriptions = [
+            activity.table.item(row, 2).text() for row in range(activity.table.rowCount())
+        ]
+        self.assertIn("Imported: Salary", descriptions)
+
+    def test_activity_import_bad_file_shows_error(self):
+        user = self.register_via_form()
+        account = self.service.get_accounts(user.id)[0]
+        source = Path(self._tmp.name) / "bad.csv"
+        source.write_text("Date,Description\n2026-12-01,Salary\n", encoding="utf-8")
+        self.nav_to(4)
+        activity = self.shell.activity_page
+        activity.filter_box.setCurrentIndex(activity.filter_box.findData(account.id))
+        self.app.processEvents()
+        activity._import_csv_file(source)
+        self.assertIn("Could not import the file", activity.banner.text())
+        self.assertIn("header row", activity.banner.text())
+
+    def test_activity_monthly_summary_follows_the_month_box(self):
+        user = self.register_via_form()
+        account = self.service.get_accounts(user.id)[0]
+        self.service.deposit(user.id, account.id, "100")
+        self.nav_to(4)
+        activity = self.shell.activity_page
+        index = activity.month_box.findData(f"{date.today().year:04d}-{date.today().month:02d}")
+        self.assertGreaterEqual(index, 0)
+        activity.month_box.setCurrentIndex(index)
+        self.app.processEvents()
+        texts = [label.text() for label in activity.findChildren(QLabel)]
+        self.assertTrue(
+            any("Money in 100.00 RON" in text and "(1 transaction)" in text for text in texts),
+            texts,
+        )
+
+        # The first entry is 11 months ago and has no transactions.
+        activity.month_box.setCurrentIndex(0)
+        self.app.processEvents()
+        texts = [label.text() for label in activity.findChildren(QLabel)]
+        self.assertIn("No transactions in this month.", texts)
+
+
+class ShortcutTests(OffscreenUITestCase):
+    def test_page_shortcuts_switch_pages(self):
+        self.register_via_form()
+        for sequence, index in (
+            ("Ctrl+2", 1), ("Ctrl+3", 2), ("Ctrl+4", 3),
+            ("Ctrl+5", 4), ("Ctrl+6", 5), ("Ctrl+1", 0),
+        ):
+            shortcut = self.shell.shortcut_map[sequence]
+            self.assertEqual(shortcut.key().toString(), sequence)
+            shortcut.activated.emit()
+            self.app.processEvents()
+            self.assertEqual(self.shell.pages.currentIndex(), index)
+            self.assertTrue(self.shell.nav_buttons[index].isChecked())
+
+    def test_all_shortcuts_are_registered(self):
+        self.register_via_form()
+        self.assertEqual(
+            set(self.shell.shortcut_map),
+            {
+                "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6",
+                "Ctrl+D", "Ctrl+Shift+W", "Ctrl+E", "Ctrl+L",
+            },
+        )
+        self.assertEqual(self.window.theme_shortcut.key().toString(), "Ctrl+Shift+M")
+        self.assertIn("Ctrl+1", self.shell.nav_buttons[0].toolTip())
+
+    def test_deposit_shortcut_opens_the_dialog(self):
+        self.register_via_form()
+        with mock.patch("App.shell.AmountDialog.exec", return_value=0) as dialog_exec:
+            self.shell.shortcut_map["Ctrl+D"].activated.emit()
+        dialog_exec.assert_called_once()
+
+    def test_export_shortcut_opens_activity_and_the_save_dialog(self):
+        user = self.register_via_form()
+        account = self.service.get_accounts(user.id)[0]
+        self.service.deposit(user.id, account.id, "100")
+        self.nav_to(0)
+        with mock.patch("App.shell.QFileDialog.getSaveFileName", return_value=("", "")):
+            self.shell.shortcut_map["Ctrl+E"].activated.emit()
+        self.assertEqual(self.shell.pages.currentIndex(), 4)
+
+    def test_logout_shortcut_logs_out(self):
+        self.register_via_form()
+        self.shell.shortcut_map["Ctrl+L"].activated.emit()
+        self.app.processEvents()
+        self.assertIs(self.window.stack.currentWidget(), self.window.auth_stack)
+        self.assertIn("logged out", self.window.login_page.banner.text())
+
+    def test_theme_shortcut_works_on_the_login_page(self):
+        self.assertEqual(self.window.theme, "light")
+        self.window.theme_shortcut.activated.emit()
+        self.app.processEvents()
+        self.assertEqual(self.window.theme, "dark")
+        self.window.theme_shortcut.activated.emit()
+        self.app.processEvents()
+        self.assertEqual(self.window.theme, "light")
 
 
 class AmountDialogButtonTests(OffscreenUITestCase):

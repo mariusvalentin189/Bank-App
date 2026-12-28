@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from datetime import date, timedelta
@@ -6,7 +7,7 @@ from pathlib import Path
 
 from datetime import datetime
 
-from Core.bank_service import MAX_ACCOUNTS_PER_USER, BankService, _csv_safe
+from Core.bank_service import MAX_ACCOUNTS_PER_USER, BankService, _csv_safe, add_months
 from Core.errors import (
     AuthenticationError,
     InsufficientFundsError,
@@ -490,10 +491,13 @@ class ScheduledTransferTests(BankServiceTestCase):
         self.bank.deposit(self.ana.id, self.ana_ron.id, "1000")
         self.tomorrow = date.today() + timedelta(days=1)
 
-    def test_create_and_list_does_not_move_money(self):
-        schedule_id = self.bank.create_scheduled_transfer(
-            self.ana.id, self.ana_ron.id, self.ana_eur.account_number, "100", self.tomorrow.isoformat(), "rent"
+    def schedule(self, target, amount="100", note=""):
+        return self.bank.create_scheduled_transfer(
+            self.ana.id, self.ana_ron.id, target, amount, self.tomorrow.isoformat(), note
         )
+
+    def test_create_reserves_the_money(self):
+        schedule_id = self.schedule(self.ana_eur.account_number, "100", "rent")
         items = self.bank.list_scheduled_transfers(self.ana.id)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["id"], schedule_id)
@@ -501,8 +505,24 @@ class ScheduledTransferTests(BankServiceTestCase):
         self.assertEqual(items[0]["amount_cents"], 10000)
         self.assertEqual(items[0]["from_currency"], "RON")
         self.assertEqual(items[0]["schedule_date"], self.tomorrow.isoformat())
-        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 100000)
-        self.assertEqual(len(self.bank.list_transactions(self.ana.id)), 1)
+        # The money leaves the source account at once and counts toward the daily limit.
+        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 90000)
+        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_eur.id).balance_cents, 0)
+        self.assertEqual(self.bank.get_daily_spending(self.ana.id)["spent_cents"], 10000)
+        latest = self.bank.list_transactions(self.ana.id)[0]
+        self.assertEqual(latest.kind, "transfer_reserved")
+        self.assertEqual(latest.formatted_amount, "-100.00 RON")
+        self.assertIn("Scheduled transfer reserved for", latest.description)
+        self.assertIn("rent", latest.description)
+
+    def test_reserved_money_cannot_be_spent_twice(self):
+        self.schedule(self.bogdan_ron.account_number, "600")
+        with self.assertRaises(InsufficientFundsError):
+            self.schedule(self.bogdan_ron.account_number, "500")
+        with self.assertRaises(InsufficientFundsError):
+            self.bank.withdraw(self.ana.id, self.ana_ron.id, "400.01")
+        self.bank.withdraw(self.ana.id, self.ana_ron.id, "400")
+        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 0)
 
     def test_creation_validation(self):
         cases = [
@@ -523,79 +543,72 @@ class ScheduledTransferTests(BankServiceTestCase):
                     user_id, account_id, target, amount, schedule_date
                 )
         self.assertEqual(self.bank.list_scheduled_transfers(self.ana.id), [])
+        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 100000)
+
+    def test_creation_checks_the_daily_limit(self):
+        self.bank.set_daily_spend_limit(self.ana.id, 5000)  # 50.00 RON
+        with self.assertRaises(ValidationError) as error:
+            self.schedule(self.bogdan_ron.account_number, "50.01")
+        self.assertIn("daily spending limit", str(error.exception))
+        self.assertEqual(self.bank.list_scheduled_transfers(self.ana.id), [])
+        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 100000)
+        self.assertEqual(self.bank.get_daily_spending(self.ana.id)["spent_cents"], 0)
 
     def test_executes_on_or_after_date(self):
-        self.bank.create_scheduled_transfer(
-            self.ana.id, self.ana_ron.id, self.bogdan_ron.account_number, "200", self.tomorrow.isoformat()
-        )
+        self.schedule(self.bogdan_ron.account_number, "200")
         self.assertEqual(self.bank.execute_scheduled_transfers(self.ana.id, today=date.today()), [])
-        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 100000)
+        self.assertEqual(self.bank.get_account(self.bogdan.id, self.bogdan_ron.id).balance_cents, 0)
 
         executed = self.bank.execute_scheduled_transfers(self.ana.id, today=self.tomorrow)
         self.assertEqual(len(executed), 1)
         self.assertEqual(executed[0]["status"], "executed")
+        # The source balance was already reduced when the money was reserved.
         self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 80000)
         self.assertEqual(self.bank.get_account(self.bogdan.id, self.bogdan_ron.id).balance_cents, 20000)
         self.assertEqual(self.bank.list_scheduled_transfers(self.ana.id)[0]["status"], "executed")
-        latest = self.bank.list_transactions(self.ana.id)
-        self.assertEqual(latest[0].kind, "transfer_out")
-        self.assertIn("Scheduled transfer to", latest[0].description)
+        bogdan_latest = self.bank.list_transactions(self.bogdan.id)[0]
+        self.assertEqual(bogdan_latest.kind, "transfer_in")
+        self.assertIn("Scheduled transfer from", bogdan_latest.description)
+        self.assertEqual(self.bank.get_daily_spending(self.ana.id)["spent_cents"], 20000)
 
         self.assertEqual(self.bank.execute_scheduled_transfers(self.ana.id, today=self.tomorrow), [])
-        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 80000)
+        self.assertEqual(self.bank.get_account(self.bogdan.id, self.bogdan_ron.id).balance_cents, 20000)
 
     def test_scheduled_transfer_converts_currency(self):
-        self.bank.create_scheduled_transfer(
-            self.ana.id, self.ana_ron.id, self.ana_eur.account_number, "100", self.tomorrow.isoformat()
-        )
+        self.schedule(self.ana_eur.account_number, "100")
+        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 90000)
         self.bank.execute_scheduled_transfers(self.ana.id, today=self.tomorrow)
         self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 90000)
         self.assertEqual(self.bank.get_account(self.ana.id, self.ana_eur.id).balance_cents, 2015)
+        latest = self.bank.list_transactions(self.ana.id, self.ana_eur.id)[0]
+        self.assertEqual(latest.formatted_amount, "+20.15 EUR")
 
-    def test_cancel(self):
-        schedule_id = self.bank.create_scheduled_transfer(
-            self.ana.id, self.ana_ron.id, self.bogdan_ron.account_number, "100", self.tomorrow.isoformat()
-        )
+    def test_cancel_returns_the_money_and_the_limit(self):
+        schedule_id = self.schedule(self.bogdan_ron.account_number, "100", "rent")
         with self.assertRaises(NotFoundError):
             self.bank.cancel_scheduled_transfer(self.bogdan.id, schedule_id)
         self.bank.cancel_scheduled_transfer(self.ana.id, schedule_id)
         self.assertEqual(self.bank.list_scheduled_transfers(self.ana.id)[0]["status"], "cancelled")
+        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 100000)
+        self.assertEqual(self.bank.get_daily_spending(self.ana.id)["spent_cents"], 0)
+        latest = self.bank.list_transactions(self.ana.id)[0]
+        self.assertEqual(latest.kind, "transfer_refund")
+        self.assertEqual(latest.formatted_amount, "+100.00 RON")
+        self.assertIn("cancelled", latest.description)
         with self.assertRaises(ValidationError):
             self.bank.cancel_scheduled_transfer(self.ana.id, schedule_id)
         self.assertEqual(self.bank.execute_scheduled_transfers(self.ana.id, today=self.tomorrow), [])
         self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 100000)
 
-    def test_fails_without_money_and_keeps_daily_limit(self):
-        self.bank.create_scheduled_transfer(
-            self.ana.id, self.ana_ron.id, self.bogdan_ron.account_number, "800", self.tomorrow.isoformat()
-        )
-        self.bank.withdraw(self.ana.id, self.ana_ron.id, "600")  # balance 400, spent 600
-        self.assertEqual(self.bank.execute_scheduled_transfers(self.ana.id, today=self.tomorrow), [])
-        self.assertEqual(self.bank.list_scheduled_transfers(self.ana.id)[0]["status"], "failed")
-        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 40000)
-        self.assertEqual(self.bank.get_account(self.bogdan.id, self.bogdan_ron.id).balance_cents, 0)
-        # The failed transfer must not use up the daily limit.
-        self.assertEqual(self.bank.get_daily_spending(self.ana.id)["spent_cents"], 60000)
-        self.assertEqual(len(self.bank.list_transactions(self.ana.id)), 2)
-
-    def test_fails_when_daily_limit_is_not_enough(self):
-        self.bank.set_daily_spend_limit(self.ana.id, 50000)  # 500.00 RON
-        self.bank.create_scheduled_transfer(
-            self.ana.id, self.ana_ron.id, self.bogdan_ron.account_number, "600", self.tomorrow.isoformat()
-        )
-        self.bank.execute_scheduled_transfers(self.ana.id, today=self.tomorrow)
-        self.assertEqual(self.bank.list_scheduled_transfers(self.ana.id)[0]["status"], "failed")
-        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 100000)
-
-    def test_fails_when_target_account_is_gone(self):
-        self.bank.create_scheduled_transfer(
-            self.ana.id, self.ana_ron.id, self.bogdan_ron.account_number, "100", self.tomorrow.isoformat()
-        )
+    def test_missing_target_account_returns_the_money(self):
+        self.schedule(self.bogdan_ron.account_number, "100")
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM accounts WHERE id = ?", (self.bogdan_ron.id,))
-        self.bank.execute_scheduled_transfers(self.ana.id, today=self.tomorrow)
+        self.assertEqual(self.bank.execute_scheduled_transfers(self.ana.id, today=self.tomorrow), [])
         self.assertEqual(self.bank.list_scheduled_transfers(self.ana.id)[0]["status"], "failed")
+        self.assertEqual(self.bank.get_account(self.ana.id, self.ana_ron.id).balance_cents, 100000)
         self.assertEqual(self.bank.get_daily_spending(self.ana.id)["spent_cents"], 0)
+        self.assertEqual(self.bank.list_transactions(self.ana.id)[0].kind, "transfer_refund")
 
 
 class RecoveryCodeTests(BankServiceTestCase):
@@ -703,6 +716,304 @@ class CsvExportTests(BankServiceTestCase):
         self.assertEqual(_csv_safe("-5"), "'-5")
         self.assertEqual(_csv_safe("@cmd"), "'@cmd")
         self.assertEqual(_csv_safe("Normal note"), "Normal note")
+
+
+class LiveExchangeRateTests(BankServiceTestCase):
+    def fake_rates(self):
+        return {"RON": Decimal("1"), "EUR": Decimal("0.2"), "USD": Decimal("0.25")}, "2026-12-28"
+
+    def test_refresh_updates_all_pairs(self):
+        self.bank._rate_fetcher = self.fake_rates
+        self.assertEqual(self.bank.refresh_exchange_rates(), "2026-12-28")
+        self.assertEqual(self.bank.get_exchange_rate("RON", "EUR"), Decimal("0.200000"))
+        self.assertEqual(self.bank.get_exchange_rate("RON", "USD"), Decimal("0.250000"))
+        self.assertEqual(self.bank.get_exchange_rate("EUR", "RON"), Decimal("5.000000"))
+        self.assertEqual(self.bank.get_exchange_rate("USD", "RON"), Decimal("4.000000"))
+        self.assertEqual(self.bank.get_exchange_rate("EUR", "USD"), Decimal("1.250000"))
+        self.assertEqual(self.bank.get_exchange_rate("USD", "EUR"), Decimal("0.800000"))
+        self.assertIsNotNone(self.bank.get_rates_updated_at())
+
+        # A cross-currency transfer uses the new rates.
+        user = self.register()
+        ron = self.current_account(user)
+        eur = self.bank.open_account(user.id, "Savings", "EUR")
+        self.bank.deposit(user.id, ron.id, "100")
+        self.bank.transfer(user.id, ron.id, eur.account_number, "50")
+        self.assertEqual(self.bank.get_account(user.id, eur.id).balance_cents, 1000)
+
+    def test_failed_refresh_keeps_saved_rates(self):
+        before = self.bank.get_exchange_rate("RON", "EUR")
+        updated_before = self.bank.get_rates_updated_at()
+
+        def broken():
+            raise OSError("no network")
+
+        self.bank._rate_fetcher = broken
+        with self.assertRaises(ValidationError) as error:
+            self.bank.refresh_exchange_rates()
+        self.assertIn("saved rates are still in use", str(error.exception))
+        self.assertEqual(self.bank.get_exchange_rate("RON", "EUR"), before)
+        self.assertEqual(self.bank.get_rates_updated_at(), updated_before)
+
+    def test_incomplete_or_bad_rates_are_rejected(self):
+        bad_replies = (
+            {"RON": Decimal("1"), "EUR": Decimal("0.2")},  # USD is missing
+            {"RON": Decimal("1"), "EUR": Decimal("0"), "USD": Decimal("0.25")},
+            {"RON": Decimal("1"), "EUR": Decimal("-0.2"), "USD": Decimal("0.25")},
+            {"RON": Decimal("1"), "EUR": "abc", "USD": Decimal("0.25")},
+        )
+        for bad in bad_replies:
+            self.bank._rate_fetcher = lambda bad=bad: (bad, "2026-12-28")
+            with self.assertRaises(ValidationError, msg=str(bad)):
+                self.bank.refresh_exchange_rates()
+        self.assertEqual(self.bank.get_exchange_rate("RON", "EUR"), Decimal("0.2015"))
+        self.assertEqual(self.bank.get_rates_updated_at(), "2026-12-27T00:00:00")
+
+
+class AccountInterestTests(BankServiceTestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = self.register()
+        self.current = self.current_account(self.user)
+        self.savings = self.bank.open_account(self.user.id, "Savings")
+        self.bank.deposit(self.user.id, self.current.id, "1000")
+        self.bank.deposit(self.user.id, self.savings.id, "1000")
+        self.today = date.today()
+
+    def test_rates_and_start_date(self):
+        self.assertEqual(self.current.interest_rate, Decimal("0.50"))
+        self.assertEqual(self.savings.interest_rate, Decimal("2.00"))
+        self.assertEqual(self.savings.formatted_interest_rate, "2.00%")
+        self.assertEqual(self.savings.last_interest_date, self.today.isoformat())
+
+    def test_no_interest_before_a_full_month(self):
+        self.assertEqual(self.bank.apply_account_interest(self.user.id, today=self.today), [])
+        day_before = add_months(self.today, 1) - timedelta(days=1)
+        self.assertEqual(self.bank.apply_account_interest(self.user.id, today=day_before), [])
+        self.assertEqual(self.bank.get_account(self.user.id, self.savings.id).balance_cents, 100000)
+
+    def test_interest_paid_for_a_full_month(self):
+        one_month = add_months(self.today, 1)
+        credited = self.bank.apply_account_interest(self.user.id, today=one_month)
+        by_id = {item["account"].id: item for item in credited}
+        # Savings: 1000 * 2.00% / 12 = 1.67. Current: 1000 * 0.50% / 12 = 0.42.
+        self.assertEqual(by_id[self.savings.id]["interest_cents"], 167)
+        self.assertEqual(by_id[self.savings.id]["months"], 1)
+        self.assertEqual(by_id[self.current.id]["interest_cents"], 42)
+        self.assertEqual(self.bank.get_account(self.user.id, self.savings.id).balance_cents, 100167)
+        self.assertEqual(self.bank.get_account(self.user.id, self.current.id).balance_cents, 100042)
+
+        savings_row = self.bank.list_transactions(self.user.id, self.savings.id)[0]
+        self.assertEqual(savings_row.kind, "interest")
+        self.assertEqual(savings_row.description, "Interest: Savings account at 2.00% for 1 month")
+        self.assertEqual(savings_row.formatted_amount, "+1.67 RON")
+        self.assertEqual(
+            self.bank.get_account(self.user.id, self.savings.id).last_interest_date,
+            one_month.isoformat(),
+        )
+        # Running again the same day pays nothing.
+        self.assertEqual(self.bank.apply_account_interest(self.user.id, today=one_month), [])
+
+    def test_several_months_and_other_currency(self):
+        eur = self.bank.open_account(self.user.id, "Savings", "EUR")
+        self.bank.deposit(self.user.id, eur.id, "500")
+        credited = self.bank.apply_account_interest(self.user.id, today=add_months(self.today, 3))
+        by_id = {item["account"].id: item for item in credited}
+        # 500 EUR * 2.00% * 3 / 12 = 2.50 EUR. Simple interest, not compounded.
+        self.assertEqual(by_id[eur.id]["interest_cents"], 250)
+        self.assertEqual(by_id[eur.id]["months"], 3)
+        self.assertEqual(self.bank.list_transactions(self.user.id, eur.id)[0].formatted_amount, "+2.50 EUR")
+
+    def test_empty_account_gets_no_transaction(self):
+        empty = self.bank.open_account(self.user.id, "Savings")
+        credited = self.bank.apply_account_interest(self.user.id, today=add_months(self.today, 1))
+        self.assertNotIn(empty.id, [item["account"].id for item in credited])
+        self.assertEqual(self.bank.list_transactions(self.user.id, empty.id), [])
+        self.assertEqual(
+            self.bank.get_account(self.user.id, empty.id).last_interest_date,
+            add_months(self.today, 1).isoformat(),
+        )
+
+
+class CsvImportTests(BankServiceTestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = self.register()
+        self.ron = self.current_account(self.user)
+        self.eur = self.bank.open_account(self.user.id, "Savings", "EUR")
+
+    def test_import_adds_and_removes_money(self):
+        text = (
+            "\ufeffDate,Description,Amount\n"
+            "2026-12-01,Salary,500\n"
+            "2026-12-03,Rent,-120.50\n"
+            "2026-12-05,Coffee,-4.50\n"
+        )
+        self.assertEqual(self.bank.import_transactions_csv(self.user.id, self.ron.id, text), 3)
+        self.assertEqual(self.bank.get_account(self.user.id, self.ron.id).balance_cents, 37500)
+        rows = self.bank.list_transactions(self.user.id, self.ron.id)
+        self.assertEqual([row.kind for row in rows], ["import_out", "import_out", "import_in"])
+        self.assertEqual(rows[0].description, "Imported: Coffee")
+        self.assertEqual(rows[0].formatted_balance, "375.00 RON")
+        self.assertEqual(rows[2].formatted_amount, "+500.00 RON")
+        self.assertTrue(rows[2].created_at.startswith("2026-12-01"))
+        # Imported rows are history and do not use the daily spending limit.
+        self.assertEqual(self.bank.get_daily_spending(self.user.id)["spent_cents"], 0)
+
+    def test_column_order_extra_columns_and_blank_lines(self):
+        text = "amount,date,description,category\n25.00,2026-12-02,Gift,other\n\n-5,2026-12-03,Bus,\n"
+        self.assertEqual(self.bank.import_transactions_csv(self.user.id, self.ron.id, text), 2)
+        self.assertEqual(self.bank.get_account(self.user.id, self.ron.id).balance_cents, 2000)
+
+    def test_other_users_account_is_rejected(self):
+        other = self.register(email="other@example.com", cnp="9999999999999")
+        with self.assertRaises(NotFoundError):
+            self.bank.import_transactions_csv(
+                other.id, self.ron.id, "Date,Description,Amount\n2026-12-01,Test,10\n"
+            )
+
+    def test_bad_files_are_rejected_and_nothing_changes(self):
+        self.bank.deposit(self.user.id, self.ron.id, "100")
+        cases = [
+            ("", "empty"),
+            ("Date,Description\n2026-12-01,Test\n", "header row with Date, Description, and Amount"),
+            ("Date,Description,Amount\n", "no rows"),
+            ("Date,Description,Amount\n01-12-2026,Test,10\n", "Row 2: enter a valid date"),
+            ("Date,Description,Amount\n2026-12-01,,10\n", "Row 2: enter a description"),
+            ("Date,Description,Amount\n2026-12-01,Test,abc\n", "Row 2: "),
+            ("Date,Description,Amount\n2026-12-01,Test,0\n", "Row 2: "),
+            ("Date,Description,Amount\n2026-12-01,Test\n", "Row 2: expected a value"),
+            (
+                "Date,Description,Amount\n2026-12-01,Test,10\n2026-12-02," + "x" * 121 + ",5\n",
+                "Row 3: the description is too long",
+            ),
+        ]
+        for text, expected in cases:
+            with self.assertRaises(ValidationError, msg=text) as error:
+                self.bank.import_transactions_csv(self.user.id, self.ron.id, text)
+            self.assertIn(expected, str(error.exception))
+        self.assertEqual(self.bank.get_account(self.user.id, self.ron.id).balance_cents, 10000)
+        rows = self.bank.list_transactions(self.user.id, self.ron.id)
+        self.assertEqual([row.kind for row in rows], ["deposit"])
+
+    def test_not_enough_money_rolls_back_the_whole_file(self):
+        self.bank.deposit(self.user.id, self.ron.id, "100")
+        text = "Date,Description,Amount\n2026-12-01,Salary,500\n2026-12-02,Rent,-650\n"
+        with self.assertRaises(InsufficientFundsError) as error:
+            self.bank.import_transactions_csv(self.user.id, self.ron.id, text)
+        self.assertIn("Row 3", str(error.exception))
+        self.assertEqual(self.bank.get_account(self.user.id, self.ron.id).balance_cents, 10000)
+        self.assertEqual(len(self.bank.list_transactions(self.user.id, self.ron.id)), 1)
+
+    def test_import_keeps_account_currency(self):
+        text = "Date,Description,Amount\n2026-12-01,Salary,50\n"
+        self.bank.import_transactions_csv(self.user.id, self.eur.id, text)
+        self.assertEqual(self.bank.get_account(self.user.id, self.eur.id).formatted_balance, "50.00 EUR")
+
+
+class MonthlySummaryTests(BankServiceTestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = self.register()
+        self.ron = self.current_account(self.user)
+        self.eur = self.bank.open_account(self.user.id, "Savings", "EUR")
+
+    def test_empty_month(self):
+        self.assertEqual(self.bank.monthly_summary(self.user.id, 2026, 5), [])
+
+    def test_summary_groups_by_currency(self):
+        # Imported rows let the test choose the exact month.
+        self.bank.import_transactions_csv(
+            self.user.id, self.ron.id,
+            "Date,Description,Amount\n2026-11-01,Salary,1000\n2026-11-02,Rent,-300\n"
+            "2026-11-03,Food,-50.25\n",
+        )
+        self.bank.import_transactions_csv(
+            self.user.id, self.eur.id,
+            "Date,Description,Amount\n2026-11-05,Bonus,80\n2026-11-06,Books,-20\n",
+        )
+        self.bank.import_transactions_csv(
+            self.user.id, self.ron.id,
+            "Date,Description,Amount\n2026-10-31,Old,999\n",
+        )
+        rows = self.bank.monthly_summary(self.user.id, 2026, 11)
+        self.assertEqual([row.currency for row in rows], ["EUR", "RON"])
+        eur, ron = rows
+        self.assertEqual(eur.money_in_cents, 8000)
+        self.assertEqual(eur.money_out_cents, 2000)
+        self.assertEqual(eur.net_cents, 6000)
+        self.assertEqual(eur.count, 2)
+        self.assertEqual(eur.formatted_in, "80.00 EUR")
+        self.assertEqual(eur.formatted_out, "-20.00 EUR")
+        self.assertEqual(eur.formatted_net, "60.00 EUR")
+        self.assertEqual(ron.money_in_cents, 100000)
+        self.assertEqual(ron.money_out_cents, 35025)
+        self.assertEqual(ron.net_cents, 64975)
+        self.assertEqual(ron.count, 3)
+        self.assertEqual(ron.formatted_in, "1,000.00 RON")
+        self.assertEqual(ron.formatted_out, "-350.25 RON")
+        self.assertEqual(ron.formatted_net, "649.75 RON")
+        # October has only its own row.
+        october = self.bank.monthly_summary(self.user.id, 2026, 10)
+        self.assertEqual(len(october), 1)
+        self.assertEqual(october[0].count, 1)
+        self.assertEqual(october[0].formatted_net, "999.00 RON")
+
+    def test_other_users_are_not_included(self):
+        other = self.register(email="other@example.com", cnp="9999999999999")
+        other_account = self.current_account(other)
+        self.bank.import_transactions_csv(
+            other.id, other_account.id, "Date,Description,Amount\n2026-11-01,Test,10\n"
+        )
+        self.assertEqual(self.bank.monthly_summary(self.user.id, 2026, 11), [])
+
+    def test_negative_net_and_bad_month(self):
+        self.bank.import_transactions_csv(
+            self.user.id, self.ron.id, "Date,Description,Amount\n2026-10-01,Start,200\n"
+        )
+        self.bank.import_transactions_csv(
+            self.user.id, self.ron.id, "Date,Description,Amount\n2026-11-01,Only out,-50\n"
+        )
+        row = self.bank.monthly_summary(self.user.id, 2026, 11)[0]
+        self.assertEqual(row.formatted_net, "-50.00 RON")
+        self.assertEqual(row.formatted_in, "0.00 RON")
+        with self.assertRaises(ValidationError):
+            self.bank.monthly_summary(self.user.id, 2026, 13)
+
+
+class MigrationTests(unittest.TestCase):
+    def test_old_accounts_table_gets_interest_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.db"
+            conn = sqlite3.connect(str(path))
+            conn.executescript(
+                """CREATE TABLE users (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT, first_name TEXT NOT NULL,
+                       last_name TEXT NOT NULL, cnp TEXT NOT NULL UNIQUE, phone TEXT NOT NULL,
+                       email TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,
+                       created_at TEXT NOT NULL);
+                   CREATE TABLE accounts (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+                       account_number TEXT NOT NULL UNIQUE, account_type TEXT NOT NULL,
+                       currency TEXT NOT NULL DEFAULT 'RON', balance_cents INTEGER NOT NULL DEFAULT 0,
+                       created_at TEXT NOT NULL);
+                   INSERT INTO users (first_name, last_name, cnp, phone, email, password_hash, created_at)
+                       VALUES ('Ana', 'Popescu', '1234567890123', '0712345678', 'ana@example.com', 'x', '2026-01-15T10:00:00');
+                   INSERT INTO accounts (user_id, account_number, account_type, currency, balance_cents, created_at)
+                       VALUES (1, '4012345678901234', 'Current', 'RON', 5000, '2026-01-15T10:00:00');"""
+            )
+            conn.close()
+            db = DatabaseManager(path)
+            try:
+                row = db._conn.execute("SELECT last_interest_date FROM accounts").fetchone()
+                self.assertEqual(row["last_interest_date"], "2026-01-15")
+                bank = BankService(db)
+                self.assertEqual(bank.get_account(1, 1).last_interest_date, "2026-01-15")
+                # One full month after the backfilled date pays interest on the old balance.
+                credited = bank.apply_account_interest(1, today=date(2026, 2, 15))
+                self.assertEqual(credited[0]["interest_cents"], 2)  # 50.00 RON * 0.50% / 12
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

@@ -3,8 +3,9 @@
 Every method checks its inputs, keeps money safe with a single database
 transaction, and raises a BankError subclass with a message for the user.
 
-Implements: daily spending limits, scheduled transfers, password-reset with
-recovery code, and CSV activity export. See ROADMAP.md.
+Implements: daily spending limits, scheduled transfers that reserve the
+money, password reset with a recovery code, account interest, live exchange
+rates, CSV export and import, and monthly summaries.
 """
 
 import calendar
@@ -16,6 +17,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from . import validators
+from .exchange_rates import fetch_live_rates, pair_rate
 from .errors import (
     AuthenticationError,
     InsufficientFundsError,
@@ -29,9 +31,11 @@ from .models import (
     CURRENCIES,
     DEFAULT_CURRENCY,
     DEFAULT_DAILY_LIMIT_CENTS,
+    MonthlySummaryRow,
     TermDeposit,
     Transaction,
     User,
+    deposit_interest_cents,
 )
 from .money import cents, format_money, from_cents, parse_amount
 from .products import product_for
@@ -44,11 +48,15 @@ LOGIN_FAILED_MESSAGE = "Email or password is incorrect."
 INVALID_RECOVERY_CODE_MESSAGE = "Invalid or expired recovery code. Request a new one."
 RECOVERY_CODE_LENGTH = 16
 RECOVERY_CODE_TTL_HOURS = 24
+MAX_IMPORT_ROWS = 1000
+IMPORT_DESCRIPTION_MAX_LENGTH = 120
 
 
 class BankService:
-    def __init__(self, database):
+    def __init__(self, database, rate_fetcher=None):
         self._db = database
+        # Callable that returns ({currency: units per 1 RON}, rate date text).
+        self._rate_fetcher = rate_fetcher or fetch_live_rates
 
     # ------------------------------------------------------------------ users
 
@@ -265,6 +273,57 @@ class BankService:
         with self._db.transaction() as conn:
             return self._convert_cents(conn, amount_cents, from_currency, to_currency)
 
+    def refresh_exchange_rates(self) -> str:
+        """Fetch live exchange rates and save them. Returns the rate date text.
+
+        Raises ValidationError when the live service cannot be used; the saved
+        rates stay in place.
+        """
+        try:
+            per_ron, rate_date = self._rate_fetcher()
+        except ValidationError:
+            raise
+        except Exception as error:  # network errors, timeouts, bad JSON
+            raise ValidationError(
+                f"Could not fetch live exchange rates ({error}). The saved rates are still in use."
+            ) from None
+
+        values = {}
+        for currency in CURRENCIES:
+            try:
+                value = Decimal(str(per_ron[currency]))
+            except (KeyError, TypeError, ArithmeticError):
+                raise ValidationError(
+                    "The exchange rate service did not return every currency."
+                ) from None
+            if not value.is_finite() or value <= 0:
+                raise ValidationError("The exchange rate service returned a bad rate.")
+            values[currency] = value
+
+        now = _now()
+        with self._db.transaction() as conn:
+            for from_currency in CURRENCIES:
+                for to_currency in CURRENCIES:
+                    if from_currency == to_currency:
+                        continue
+                    rate = pair_rate(values, from_currency, to_currency)
+                    conn.execute(
+                        """INSERT INTO exchange_rates (from_currency, to_currency, rate, updated_at)
+                           VALUES (?, ?, ?, ?)
+                           ON CONFLICT(from_currency, to_currency)
+                           DO UPDATE SET rate = excluded.rate, updated_at = excluded.updated_at""",
+                        (from_currency, to_currency, format(rate, "f"), now),
+                    )
+        return rate_date or now[:10]
+
+    def get_rates_updated_at(self) -> str | None:
+        """Return when the saved exchange rates were last updated, or None."""
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT MAX(updated_at) AS updated_at FROM exchange_rates"
+            ).fetchone()
+        return row["updated_at"] if row is not None else None
+
     def _rate(self, conn, from_currency: str, to_currency: str) -> Decimal:
         """Exchange rate inside an open transaction."""
         if from_currency == to_currency:
@@ -350,7 +409,12 @@ class BankService:
         schedule_date: str,
         note: str = "",
     ) -> int:
-        """Schedule a one-off transfer for a future date. Returns the new schedule id."""
+        """Schedule a one-off transfer for a future date. Returns the new schedule id.
+
+        The amount is set aside at once: it leaves the source balance and is
+        kept until the schedule date. Cancelling returns it to the source
+        account. The amount counts toward the daily spending limit at once.
+        """
         to_account_number = validators.validate_account_number(to_account_number)
         amount_cents = cents(parse_amount(amount_input))
         note = validators.validate_note(note)
@@ -380,6 +444,9 @@ class BankService:
                 raise InsufficientFundsError(
                     f"Not enough money. The available balance is {source.formatted_balance}."
                 )
+            self._check_and_record_daily_spend(
+                conn, user_id, amount_cents, "Scheduled transfer", source.currency
+            )
             cursor = conn.execute(
                 """INSERT INTO scheduled_transfers
                    (user_id, from_account_id, to_account_number, amount_cents, note,
@@ -390,7 +457,17 @@ class BankService:
                     schedule_date, now,
                 ),
             )
-        return cursor.lastrowid
+            schedule_id = cursor.lastrowid
+            # Reserve the money: take it from the source balance now.
+            reserved_balance = source.balance_cents - amount_cents
+            self._update_balance(conn, source.id, reserved_balance)
+            self._record_transaction(
+                conn, source.id, "transfer_reserved", -amount_cents,
+                f"Scheduled transfer reserved for ...{target.last4} on {schedule_date}" +
+                (f" - {note}" if note else ""),
+                reserved_balance, now,
+            )
+        return schedule_id
 
     def list_scheduled_transfers(self, user_id: int) -> list:
         """List all scheduled transfers for a user, newest first."""
@@ -407,14 +484,20 @@ class BankService:
         return [dict(row) for row in rows]
 
     def execute_scheduled_transfers(self, user_id: int, today: date | None = None) -> list:
-        """Execute pending scheduled transfers whose date has arrived. Returns executed transfers."""
+        """Run pending scheduled transfers whose date has arrived. Returns executed transfers.
+
+        The money was already set aside when the transfer was scheduled, so
+        running it only credits the receiver. If the destination account no
+        longer exists, the reserved money goes back to the source account and
+        the scheduled transfer is marked as failed.
+        """
         today_iso = (today or date.today()).isoformat()
         now = _now()
         executed: list = []
 
         with self._db.transaction() as conn:
             rows = conn.execute(
-                """SELECT s.*, a.account_number AS from_account_number, a.balance_cents,
+                """SELECT s.*, a.account_number AS from_account_number,
                           a.currency AS from_currency
                    FROM scheduled_transfers s
                    JOIN accounts a ON a.id = s.from_account_id
@@ -425,43 +508,25 @@ class BankService:
             for row in rows:
                 transfer = dict(row)
                 amount_cents = transfer["amount_cents"]
-                source_balance = transfer["balance_cents"]
-
                 to_row = conn.execute(
                     "SELECT * FROM accounts WHERE account_number = ?",
                     (transfer["to_account_number"],),
                 ).fetchone()
                 if to_row is None or to_row["id"] == transfer["from_account_id"]:
+                    self._refund_scheduled(conn, transfer, now, "Scheduled transfer returned")
                     self._mark_scheduled_failed(conn, transfer["id"])
                     continue
                 to_account = _account_from_row(to_row)
-
-                # Check the balance before recording the spend, so a failed
-                # transfer does not use up the daily limit.
-                if amount_cents > source_balance:
-                    self._mark_scheduled_failed(conn, transfer["id"])
-                    continue
                 try:
-                    self._check_and_record_daily_spend(
-                        conn, user_id, amount_cents, "Scheduled transfer", transfer["from_currency"]
+                    converted_cents = self._convert_cents(
+                        conn, amount_cents, transfer["from_currency"], to_account.currency
                     )
                 except ValidationError:
+                    self._refund_scheduled(conn, transfer, now, "Scheduled transfer returned")
                     self._mark_scheduled_failed(conn, transfer["id"])
                     continue
-
-                converted_cents = self._convert_cents(
-                    conn, amount_cents, transfer["from_currency"], to_account.currency
-                )
-                new_source_balance = source_balance - amount_cents
                 new_target_balance = to_account.balance_cents + converted_cents
-                self._update_balance(conn, transfer["from_account_id"], new_source_balance)
                 self._update_balance(conn, to_account.id, new_target_balance)
-                self._record_transaction(
-                    conn, transfer["from_account_id"], "transfer_out", -amount_cents,
-                    f"Scheduled transfer to ...{to_account.last4}" +
-                    (f" - {transfer['note']}" if transfer["note"] else ""),
-                    new_source_balance, now,
-                )
                 self._record_transaction(
                     conn, to_account.id, "transfer_in", converted_cents,
                     f"Scheduled transfer from ...{transfer['from_account_number'][-4:]}" +
@@ -470,7 +535,7 @@ class BankService:
                 )
                 conn.execute(
                     "UPDATE scheduled_transfers SET status = 'executed', executed_at = ? WHERE id = ?",
-                    (now, transfer["id"],),
+                    (now, transfer["id"]),
                 )
                 executed.append(dict(transfer, status="executed", executed_at=now))
 
@@ -481,8 +546,35 @@ class BankService:
             "UPDATE scheduled_transfers SET status = 'failed' WHERE id = ?", (transfer_id,)
         )
 
+    def _refund_scheduled(self, conn, transfer: dict, now: str, label: str) -> None:
+        """Return reserved money to the source account of a cancelled or failed transfer."""
+        row = conn.execute(
+            "SELECT * FROM accounts WHERE id = ?", (transfer["from_account_id"],)
+        ).fetchone()
+        if row is None:
+            return
+        account = _account_from_row(row)
+        new_balance = account.balance_cents + transfer["amount_cents"]
+        self._update_balance(conn, account.id, new_balance)
+        self._record_transaction(
+            conn, account.id, "transfer_refund", transfer["amount_cents"],
+            f"{label} for ...{transfer['to_account_number'][-4:]}" +
+            (f" - {transfer['note']}" if transfer["note"] else ""),
+            new_balance, now,
+        )
+        # Give back the part of today's spending limit that the reservation used.
+        spend_cents = self._convert_cents(
+            conn, transfer["amount_cents"], account.currency, DEFAULT_CURRENCY
+        )
+        conn.execute(
+            """UPDATE users SET daily_spent_cents = MAX(0, daily_spent_cents - ?)
+               WHERE id = ? AND daily_spent_date = ?""",
+            (spend_cents, transfer["user_id"], date.today().isoformat()),
+        )
+
     def cancel_scheduled_transfer(self, user_id: int, transfer_id: int) -> None:
-        """Cancel a pending scheduled transfer."""
+        """Cancel a pending scheduled transfer and return the reserved money."""
+        now = _now()
         with self._db.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM scheduled_transfers WHERE id = ? AND user_id = ?",
@@ -492,6 +584,7 @@ class BankService:
                 raise NotFoundError("Scheduled transfer not found.")
             if row["status"] != "pending":
                 raise ValidationError("Only pending scheduled transfers can be cancelled.")
+            self._refund_scheduled(conn, dict(row), now, "Scheduled transfer cancelled")
             conn.execute(
                 "UPDATE scheduled_transfers SET status = 'cancelled' WHERE id = ?",
                 (transfer_id,),
@@ -690,9 +783,10 @@ class BankService:
         }
         number = generate_account_number(existing)
         cursor = conn.execute(
-            """INSERT INTO accounts (user_id, account_number, account_type, currency, balance_cents, created_at)
-               VALUES (?, ?, ?, ?, 0, ?)""",
-            (user_id, number, account_type, currency, now),
+            """INSERT INTO accounts
+               (user_id, account_number, account_type, currency, balance_cents, created_at, last_interest_date)
+               VALUES (?, ?, ?, ?, 0, ?, ?)""",
+            (user_id, number, account_type, currency, now, now[:10]),
         )
         return cursor.lastrowid
 
@@ -824,6 +918,114 @@ class BankService:
                 (limit_cents, user_id),
             )
 
+    # ------------------------------------------------------- account interest
+
+    def apply_account_interest(self, user_id: int, today: date | None = None) -> list[dict]:
+        """Pay simple interest for every full month since the last interest date.
+
+        Current and Savings accounts earn interest (see ACCOUNT_INTEREST_RATES)
+        on the balance at the moment of payment. Interest is added in the
+        currency of the account, with one transaction per account. Returns a
+        list of {"account", "interest_cents", "months"} for paid accounts.
+        """
+        today = today or date.today()
+        now = _now()
+        credited: list[dict] = []
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM accounts WHERE user_id = ? ORDER BY id", (user_id,)
+            ).fetchall()
+            for row in rows:
+                account = _account_from_row(row)
+                if not account.last_interest_date:
+                    continue
+                try:
+                    start = date.fromisoformat(account.last_interest_date)
+                except ValueError:
+                    continue
+                months = _full_months(start, today)
+                if months < 1:
+                    continue
+                interest_cents = deposit_interest_cents(
+                    account.balance_cents, account.interest_rate, months
+                )
+                if interest_cents > 0:
+                    new_balance = account.balance_cents + interest_cents
+                    self._update_balance(conn, account.id, new_balance)
+                    unit = "month" if months == 1 else "months"
+                    self._record_transaction(
+                        conn, account.id, "interest", interest_cents,
+                        f"Interest: {account.type_label} at {account.interest_rate:.2f}% for {months} {unit}",
+                        new_balance, now,
+                    )
+                    credited.append(
+                        {"account": account, "interest_cents": interest_cents, "months": months}
+                    )
+                conn.execute(
+                    "UPDATE accounts SET last_interest_date = ? WHERE id = ?",
+                    (add_months(start, months).isoformat(), account.id),
+                )
+        return credited
+
+    # ------------------------------------------------------- CSV import
+
+    def import_transactions_csv(self, user_id: int, account_id: int, csv_text: str) -> int:
+        """Import deposits and withdrawals into one account from CSV text.
+
+        The file needs a header with Date, Description, and Amount. Dates are
+        YYYY-MM-DD. A positive amount adds money, a negative amount takes
+        money out. All rows are checked first: either every row is imported or
+        none is. Imported rows are history, so they do not count toward the
+        daily spending limit. Returns the number of imported rows.
+        """
+        entries = _parse_import_rows(csv_text)
+        with self._db.transaction() as conn:
+            account = self._require_account(conn, user_id, account_id)
+            balance = account.balance_cents
+            for line, when_date, description, signed_cents in entries:
+                if balance + signed_cents < 0:
+                    raise InsufficientFundsError(
+                        f"Row {line}: not enough money. The balance is "
+                        f"{format_money(balance, currency=account.currency)}."
+                    )
+                balance += signed_cents
+                kind = "import_in" if signed_cents > 0 else "import_out"
+                self._record_transaction(
+                    conn, account.id, kind, signed_cents, f"Imported: {description}",
+                    balance, f"{when_date}T00:00:00",
+                )
+            self._update_balance(conn, account.id, balance)
+        return len(entries)
+
+    # ------------------------------------------------------- monthly summary
+
+    def monthly_summary(self, user_id: int, year: int, month: int) -> list[MonthlySummaryRow]:
+        """Return money in, money out, net, and count for one month, per currency."""
+        if not 1 <= month <= 12:
+            raise ValidationError("Choose a valid month.")
+        prefix = f"{int(year):04d}-{int(month):02d}"
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                """SELECT a.currency AS currency,
+                          SUM(CASE WHEN t.amount_cents > 0 THEN t.amount_cents ELSE 0 END) AS money_in,
+                          SUM(CASE WHEN t.amount_cents < 0 THEN -t.amount_cents ELSE 0 END) AS money_out,
+                          COUNT(*) AS count
+                   FROM transactions t JOIN accounts a ON a.id = t.account_id
+                   WHERE a.user_id = ? AND substr(t.created_at, 1, 7) = ?
+                   GROUP BY a.currency
+                   ORDER BY a.currency""",
+                (user_id, prefix),
+            ).fetchall()
+        return [
+            MonthlySummaryRow(
+                currency=row["currency"],
+                money_in_cents=row["money_in"] or 0,
+                money_out_cents=row["money_out"] or 0,
+                count=row["count"],
+            )
+            for row in rows
+        ]
+
 # ------------------------------------------------------------------ helpers
 
 def _now() -> str:
@@ -836,6 +1038,66 @@ def add_months(start: date, months: int) -> date:
     month = month_index % 12 + 1
     day = min(start.day, calendar.monthrange(year, month)[1])
     return date(year, month, day)
+
+
+def _full_months(start: date, today: date) -> int:
+    """Number of complete months from start to today."""
+    if today <= start:
+        return 0
+    months = (today.year - start.year) * 12 + (today.month - start.month)
+    if add_months(start, months) > today:
+        months -= 1
+    return max(0, months)
+
+
+def _parse_import_rows(csv_text: str) -> list[tuple[int, str, str, int]]:
+    """Check the CSV text for import. Return (line, date, description, cents) rows."""
+    text = (csv_text or "").lstrip("\ufeff")
+    rows = list(csv.reader(io.StringIO(text)))
+    if not rows:
+        raise ValidationError("The CSV file is empty.")
+    header = [cell.strip().lower() for cell in rows[0]]
+    try:
+        date_col = header.index("date")
+        description_col = header.index("description")
+        amount_col = header.index("amount")
+    except ValueError:
+        raise ValidationError(
+            "The CSV file needs a header row with Date, Description, and Amount."
+        ) from None
+
+    entries: list[tuple[int, str, str, int]] = []
+    for line, row in enumerate(rows[1:], start=2):
+        if not any(cell.strip() for cell in row):
+            continue
+        if len(entries) >= MAX_IMPORT_ROWS:
+            raise ValidationError(f"The CSV file has too many rows ({MAX_IMPORT_ROWS} at most).")
+        if len(row) <= max(date_col, description_col, amount_col):
+            raise ValidationError(f"Row {line}: expected a value for Date, Description, and Amount.")
+        try:
+            when = date.fromisoformat(row[date_col].strip())
+        except ValueError:
+            raise ValidationError(f"Row {line}: enter a valid date (YYYY-MM-DD).") from None
+        description = row[description_col].strip()
+        if not description:
+            raise ValidationError(f"Row {line}: enter a description.")
+        if len(description) > IMPORT_DESCRIPTION_MAX_LENGTH:
+            raise ValidationError(
+                f"Row {line}: the description is too long "
+                f"({IMPORT_DESCRIPTION_MAX_LENGTH} characters at most)."
+            )
+        amount_text = row[amount_col].strip().replace(" ", "")
+        is_out = amount_text.startswith("-")
+        try:
+            amount_cents = cents(parse_amount(amount_text.lstrip("+-")))
+        except ValidationError as error:
+            raise ValidationError(f"Row {line}: {error}") from None
+        entries.append(
+            (line, when.isoformat(), description, -amount_cents if is_out else amount_cents)
+        )
+    if not entries:
+        raise ValidationError("The CSV file has no rows to import.")
+    return entries
 
 
 def _csv_safe(text: str) -> str:
@@ -869,6 +1131,7 @@ def _account_from_row(row) -> Account:
         currency=row["currency"],
         balance_cents=row["balance_cents"],
         created_at=row["created_at"],
+        last_interest_date=row["last_interest_date"],
     )
 
 

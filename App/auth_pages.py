@@ -2,6 +2,7 @@
 
 from PyQt6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
 
+from Core.email_delivery import email_settings_from_env, send_recovery_code
 from Core.errors import BankError
 from Custom.custom_classes import DigitOnlyLineEdit
 from .widgets import (
@@ -13,6 +14,16 @@ from .widgets import (
     primary_button,
     secondary_button,
 )
+
+_FROM_ENV = object()
+
+
+def _deliverer_from_env():
+    """Return a function that sends the code by email, or None when email is not set up."""
+    settings = email_settings_from_env()
+    if not settings.configured:
+        return None
+    return lambda to_email, code: send_recovery_code(settings, to_email, code)
 
 
 def _brand_panel() -> QFrame:
@@ -131,6 +142,7 @@ class LoginPage(QWidget):
         theme_row = QHBoxLayout()
         theme_row.addStretch(1)
         self.theme_button = link_button("Dark mode", self._app.toggle_theme)
+        self.theme_button.setToolTip("Switch between light and dark (Ctrl+Shift+M)")
         theme_row.addWidget(self.theme_button)
         theme_row.addStretch(1)
         layout.addLayout(theme_row)
@@ -174,13 +186,16 @@ class LoginPage(QWidget):
 class ResetPasswordDialog(QDialog):
     """Two-step password reset with a one-time recovery code.
 
-    This demo sends no email, so the code is shown in the dialog after it is
-    created. The database stores only a hash of the code.
+    When SMTP settings are present in the environment, the code is sent by
+    email. Otherwise the code is shown in the dialog. The database stores only
+    a hash of the code. `deliver_code` is for tests: a callable
+    (to_email, code) that sends the email, or None to show the code on screen.
     """
 
-    def __init__(self, parent, service, email: str = ""):
+    def __init__(self, parent, service, email: str = "", deliver_code=_FROM_ENV):
         super().__init__(parent)
         self._service = service
+        self._deliver_code = _deliverer_from_env() if deliver_code is _FROM_ENV else deliver_code
 
         self.setObjectName("Dialog")
         self.setWindowTitle("Reset password")
@@ -194,7 +209,8 @@ class ResetPasswordDialog(QDialog):
         layout.addWidget(make_label("Reset your password", "DialogTitle"))
         layout.addWidget(
             make_label(
-                "Enter your email to create a one-time recovery code. The code is valid for 24 hours.",
+                "Enter your email to create a one-time recovery code. The code is valid for "
+                "24 hours and is sent by email when email delivery is set up.",
                 "HintLabel",
                 wrap=True,
             )
@@ -236,15 +252,30 @@ class ResetPasswordDialog(QDialog):
 
     def _send_code(self) -> None:
         self.banner.clear()
-        code = self._service.generate_recovery_code(self.email.text())
+        email = self.email.text().strip()
+        code = self._service.generate_recovery_code(email)
         if code is None:
             self.banner.show_message(
                 "If an account exists for this email, a recovery code was created.",
                 "info",
             )
             return
+        if self._deliver_code is None:
+            self.banner.show_message(
+                f"Recovery code (shown here because email delivery is not set up): {code}",
+                "info",
+            )
+            return
+        try:
+            self._deliver_code(email, code)
+        except BankError as error:
+            self.banner.show_message(
+                f"{error} Recovery code (shown here instead): {code}", "error"
+            )
+            return
         self.banner.show_message(
-            f"Recovery code (shown here because this demo sends no email): {code}",
+            "If an account exists for this email, a recovery code was sent by email. "
+            "The code is valid for 24 hours.",
             "info",
         )
 
@@ -339,6 +370,7 @@ class RegisterPage(QWidget):
         theme_row = QHBoxLayout()
         theme_row.addStretch(1)
         self.theme_button = link_button("Dark mode", self._app.toggle_theme)
+        self.theme_button.setToolTip("Switch between light and dark (Ctrl+Shift+M)")
         theme_row.addWidget(self.theme_button)
         theme_row.addStretch(1)
         layout.addLayout(theme_row)

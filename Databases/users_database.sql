@@ -18,7 +18,6 @@ CREATE TABLE IF NOT EXISTS users (
     daily_spent_date TEXT,
     daily_spend_limit_cents INTEGER NOT NULL DEFAULT 500000 CHECK (daily_spend_limit_cents >= 0)
 );
-CREATE INDEX IF NOT EXISTS idx_users_recovery_code ON users(recovery_code);
 
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -27,7 +26,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     account_type TEXT NOT NULL CHECK (account_type IN ('Current', 'Savings')),
     currency TEXT NOT NULL DEFAULT 'RON' CHECK (currency IN ('RON', 'EUR', 'USD')),
     balance_cents INTEGER NOT NULL DEFAULT 0 CHECK (balance_cents >= 0),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    last_interest_date TEXT
 );
 
 CREATE TABLE IF NOT EXISTS exchange_rates (

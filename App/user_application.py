@@ -2,6 +2,7 @@
 
 import sys
 
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import QApplication, QMainWindow, QStackedWidget
 
 from Core.bank_service import BankService
@@ -36,6 +37,10 @@ class UserApplication(QMainWindow):
         self.stack.addWidget(self.auth_stack)
         self.stack.addWidget(self.shell)
         self.setCentralWidget(self.stack)
+
+        # Works on every page, including the login and register pages.
+        self.theme_shortcut = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
+        self.theme_shortcut.activated.connect(self.toggle_theme)
 
         self._apply_theme()
         self.show_login()

@@ -14,9 +14,12 @@ CURRENCY_LABELS = {"RON": "Romanian Leu", "EUR": "Euro", "USD": "US Dollar"}
 DEFAULT_CURRENCY = CURRENCY
 DEFAULT_DAILY_LIMIT_CENTS = 500_000  # 5,000.00 RON
 
+# Interest per year for money kept in an account (simple interest, paid monthly).
+ACCOUNT_INTEREST_RATES = {"Current": Decimal("0.50"), "Savings": Decimal("2.00")}
+
 
 def deposit_interest_cents(principal_cents: int, annual_rate: Decimal, months: int) -> int:
-    """Interest for a term deposit: principal * rate% * months / 12, rounded to cents."""
+    """Interest for a term deposit or account: principal * rate% * months / 12, rounded to cents."""
     principal = from_cents(principal_cents)
     interest = principal * annual_rate / Decimal(100) * Decimal(months) / Decimal(12)
     return cents(interest.quantize(CENT, rounding=ROUND_HALF_UP))
@@ -61,10 +64,19 @@ class Account:
     currency: str
     balance_cents: int
     created_at: str
+    last_interest_date: str | None = None
 
     @property
     def type_label(self) -> str:
         return ACCOUNT_LABELS.get(self.account_type, self.account_type)
+
+    @property
+    def interest_rate(self) -> Decimal:
+        return ACCOUNT_INTEREST_RATES.get(self.account_type, Decimal("0"))
+
+    @property
+    def formatted_interest_rate(self) -> str:
+        return f"{self.interest_rate:.2f}%"
 
     @property
     def formatted_balance(self) -> str:
@@ -211,6 +223,32 @@ class TermDeposit:
     @property
     def formatted_settled(self) -> str:
         return _format_datetime(self.settled_at) if self.settled_at else ""
+
+
+@dataclass(frozen=True)
+class MonthlySummaryRow:
+    """Money in and money out for one month, in one currency."""
+
+    currency: str
+    money_in_cents: int
+    money_out_cents: int
+    count: int
+
+    @property
+    def net_cents(self) -> int:
+        return self.money_in_cents - self.money_out_cents
+
+    @property
+    def formatted_in(self) -> str:
+        return format_money(self.money_in_cents, currency=self.currency)
+
+    @property
+    def formatted_out(self) -> str:
+        return format_money(-self.money_out_cents, currency=self.currency)
+
+    @property
+    def formatted_net(self) -> str:
+        return format_money(self.net_cents, currency=self.currency)
 
 
 def _format_date(value: str) -> str:

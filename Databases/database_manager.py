@@ -44,6 +44,12 @@ class DatabaseManager:
             self._conn.execute(
                 "ALTER TABLE accounts ADD COLUMN currency TEXT NOT NULL DEFAULT 'RON' CHECK (currency IN ('RON', 'EUR', 'USD'))"
             )
+        if "last_interest_date" not in existing:
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN last_interest_date TEXT")
+        self._conn.execute(
+            """UPDATE accounts SET last_interest_date = substr(created_at, 1, 10)
+               WHERE last_interest_date IS NULL"""
+        )
         existing_users = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(users)").fetchall()
@@ -59,6 +65,10 @@ class DatabaseManager:
                 self._conn.execute(
                     f"ALTER TABLE users ADD COLUMN {column} {definition}"
                 )
+        # Created after the migration so old databases without recovery_code work too.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_recovery_code ON users(recovery_code)"
+        )
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         """Read a small app setting, for example the chosen theme."""

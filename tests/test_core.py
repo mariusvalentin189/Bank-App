@@ -1,9 +1,20 @@
+import io
+import json
+import smtplib
 import unittest
 from decimal import Decimal
+from unittest import mock
 
 from Core import validators
+from Core.email_delivery import (
+    EmailSettings,
+    build_recovery_email,
+    email_settings_from_env,
+    send_recovery_code,
+)
 from Core.errors import ValidationError
-from Core.models import Transaction, deposit_interest_cents
+from Core.exchange_rates import fetch_live_rates, pair_rate
+from Core.models import Account, MonthlySummaryRow, Transaction, deposit_interest_cents
 from Core.money import cents, format_money, from_cents, parse_amount
 from Core.products import DEPOSIT_PRODUCTS, product_for
 from Core.security import (
@@ -173,6 +184,210 @@ class TransactionModelTests(unittest.TestCase):
         )
         self.assertEqual(tx.formatted_amount, "+20.15 EUR")
         self.assertEqual(tx.formatted_balance, "120.15 EUR")
+
+
+class AccountModelTests(unittest.TestCase):
+    def test_interest_rate_labels(self):
+        current = Account(
+            id=1, user_id=1, account_number="40" + "0" * 14, account_type="Current",
+            currency="RON", balance_cents=0, created_at="2026-12-27T10:00:00",
+            last_interest_date="2026-12-27",
+        )
+        savings = Account(
+            id=2, user_id=1, account_number="40" + "1" * 14, account_type="Savings",
+            currency="EUR", balance_cents=0, created_at="2026-12-27T10:00:00",
+        )
+        self.assertEqual(current.interest_rate, Decimal("0.50"))
+        self.assertEqual(current.formatted_interest_rate, "0.50%")
+        self.assertEqual(savings.interest_rate, Decimal("2.00"))
+        self.assertEqual(savings.formatted_interest_rate, "2.00%")
+
+
+class MonthlySummaryRowTests(unittest.TestCase):
+    def test_formatting(self):
+        row = MonthlySummaryRow(currency="EUR", money_in_cents=8000, money_out_cents=2000, count=2)
+        self.assertEqual(row.net_cents, 6000)
+        self.assertEqual(row.formatted_in, "80.00 EUR")
+        self.assertEqual(row.formatted_out, "-20.00 EUR")
+        self.assertEqual(row.formatted_net, "60.00 EUR")
+
+        zero = MonthlySummaryRow(currency="RON", money_in_cents=0, money_out_cents=0, count=0)
+        self.assertEqual(zero.formatted_in, "0.00 RON")
+        self.assertEqual(zero.formatted_out, "0.00 RON")
+        self.assertEqual(zero.formatted_net, "0.00 RON")
+
+        negative = MonthlySummaryRow(currency="RON", money_in_cents=100, money_out_cents=500, count=2)
+        self.assertEqual(negative.formatted_net, "-4.00 RON")
+
+
+class FakeRateResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class ExchangeRateServiceTests(unittest.TestCase):
+    def test_pair_rate(self):
+        per_ron = {"RON": Decimal("1"), "EUR": Decimal("0.2"), "USD": Decimal("0.25")}
+        self.assertEqual(pair_rate(per_ron, "RON", "EUR"), Decimal("0.200000"))
+        self.assertEqual(pair_rate(per_ron, "EUR", "RON"), Decimal("5.000000"))
+        self.assertEqual(pair_rate(per_ron, "EUR", "USD"), Decimal("1.250000"))
+        self.assertEqual(pair_rate(per_ron, "EUR", "EUR"), Decimal("1"))
+
+    def test_fetch_live_rates_parses_the_reply(self):
+        payload = {
+            "amount": 1.0, "base": "RON", "date": "2026-12-28",
+            "rates": {"EUR": 0.18696, "USD": 0.19962},
+        }
+        response = FakeRateResponse(json.dumps(payload).encode("utf-8"))
+        with mock.patch("Core.exchange_rates.urlopen", return_value=response) as fake:
+            per_ron, rate_date = fetch_live_rates("https://example.test/rates")
+        self.assertEqual(rate_date, "2026-12-28")
+        self.assertEqual(per_ron["RON"], Decimal("1"))
+        self.assertEqual(per_ron["EUR"], Decimal("0.18696"))
+        self.assertEqual(per_ron["USD"], Decimal("0.19962"))
+        request = fake.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.test/rates")
+
+    def test_fetch_live_rates_rejects_bad_replies(self):
+        replies = (
+            {"rates": {"EUR": 0.18}},  # USD is missing
+            {"rates": {"EUR": 0.18, "USD": "abc"}},
+            {"rates": {"EUR": 0, "USD": 0.2}},
+            {"nope": 1},
+        )
+        for payload in replies:
+            response = FakeRateResponse(json.dumps(payload).encode("utf-8"))
+            with mock.patch("Core.exchange_rates.urlopen", return_value=response):
+                with self.assertRaises(ValidationError, msg=str(payload)):
+                    fetch_live_rates("https://example.test/rates")
+
+
+class FakeSMTP:
+    def __init__(self, host, port, timeout=None, *, extn=True, fail_login=False):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.extn = extn
+        self.fail_login = fail_login
+        self.ehlo_calls = 0
+        self.starttls_calls = 0
+        self.login_args = None
+        self.messages = []
+        self.quit_called = False
+
+    def ehlo(self):
+        self.ehlo_calls += 1
+
+    def has_extn(self, name):
+        return self.extn and name == "starttls"
+
+    def starttls(self, context=None):
+        self.starttls_calls += 1
+
+    def login(self, user, password):
+        if self.fail_login:
+            raise smtplib.SMTPAuthenticationError(535, b"bad login")
+        self.login_args = (user, password)
+
+    def send_message(self, message):
+        self.messages.append(message)
+
+    def quit(self):
+        self.quit_called = True
+
+
+class EmailDeliveryTests(unittest.TestCase):
+    def test_settings_from_env(self):
+        settings = email_settings_from_env({})
+        self.assertFalse(settings.configured)
+        self.assertEqual(settings.port, 587)
+
+        settings = email_settings_from_env({
+            "BANK_APP_SMTP_HOST": "smtp.example.com",
+            "BANK_APP_SMTP_PORT": "465",
+            "BANK_APP_SMTP_USER": "bank@example.com",
+            "BANK_APP_SMTP_PASSWORD": "pw",
+        })
+        self.assertTrue(settings.configured)
+        self.assertEqual(
+            (settings.host, settings.port, settings.user, settings.password, settings.sender),
+            ("smtp.example.com", 465, "bank@example.com", "pw", "bank@example.com"),
+        )
+
+        odd = email_settings_from_env({
+            "BANK_APP_SMTP_HOST": "h", "BANK_APP_SMTP_PORT": "abc", "BANK_APP_SMTP_FROM": "sender@example.com",
+        })
+        self.assertEqual(odd.port, 587)
+        self.assertEqual(odd.sender, "sender@example.com")
+
+    def test_build_message(self):
+        message = build_recovery_email("bank@example.com", "ana@example.com", "ABC123", 24)
+        self.assertEqual(message["From"], "bank@example.com")
+        self.assertEqual(message["To"], "ana@example.com")
+        self.assertIn("My Bank", message["Subject"])
+        body = message.get_content()
+        self.assertIn("ABC123", body)
+        self.assertIn("24 hours", body)
+
+    def test_send_with_starttls_and_login(self):
+        created = {}
+
+        def factory(host, port, timeout=None):
+            created["client"] = FakeSMTP(host, port, timeout)
+            return created["client"]
+
+        settings = EmailSettings(
+            host="smtp.example.com", port=587, user="bank@example.com",
+            password="pw", sender="bank@example.com",
+        )
+        send_recovery_code(settings, "ana@example.com", "ABC123", smtp_factory=factory)
+        smtp = created["client"]
+        self.assertEqual((smtp.host, smtp.port), ("smtp.example.com", 587))
+        self.assertEqual(smtp.starttls_calls, 1)
+        self.assertEqual(smtp.login_args, ("bank@example.com", "pw"))
+        self.assertEqual(len(smtp.messages), 1)
+        self.assertEqual(smtp.messages[0]["To"], "ana@example.com")
+        self.assertIn("ABC123", smtp.messages[0].get_content())
+        self.assertTrue(smtp.quit_called)
+
+    def test_no_starttls_and_no_login_when_not_needed(self):
+        smtp = FakeSMTP("h", 25, extn=False)
+        settings = EmailSettings(host="h", port=25, sender="s@example.com")
+        send_recovery_code(
+            settings, "a@example.com", "X",
+            smtp_factory=lambda host, port, timeout=None: smtp,
+        )
+        self.assertEqual(smtp.starttls_calls, 0)
+        self.assertIsNone(smtp.login_args)
+        self.assertEqual(len(smtp.messages), 1)
+
+    def test_errors_become_validation_errors(self):
+        with self.assertRaises(ValidationError):
+            send_recovery_code(EmailSettings(), "a@example.com", "X")
+
+        def refuse(host, port, timeout=None):
+            raise ConnectionRefusedError("refused")
+
+        with self.assertRaises(ValidationError) as error:
+            send_recovery_code(
+                EmailSettings(host="h", sender="s@example.com"), "a@example.com", "X",
+                smtp_factory=refuse,
+            )
+        self.assertIn("Could not connect", str(error.exception))
+
+        smtp = FakeSMTP("h", 587, fail_login=True)
+        with self.assertRaises(ValidationError) as error:
+            send_recovery_code(
+                EmailSettings(host="h", user="u", password="p", sender="s@example.com"),
+                "a@example.com", "X",
+                smtp_factory=lambda host, port, timeout=None: smtp,
+            )
+        self.assertIn("did not accept", str(error.exception))
+        self.assertTrue(smtp.quit_called)
+        self.assertEqual(smtp.messages, [])
 
 
 if __name__ == "__main__":
