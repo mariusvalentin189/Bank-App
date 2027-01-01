@@ -301,6 +301,9 @@ class BankService:
             values[currency] = value
 
         now = _now()
+        # Store the rate date from the service, so the "updated on" label shows
+        # the date of the rates, not the time of the request.
+        updated_at = _rate_timestamp(rate_date) or now
         with self._db.transaction() as conn:
             for from_currency in CURRENCIES:
                 for to_currency in CURRENCIES:
@@ -312,7 +315,7 @@ class BankService:
                            VALUES (?, ?, ?, ?)
                            ON CONFLICT(from_currency, to_currency)
                            DO UPDATE SET rate = excluded.rate, updated_at = excluded.updated_at""",
-                        (from_currency, to_currency, format(rate, "f"), now),
+                        (from_currency, to_currency, format(rate, "f"), updated_at),
                     )
         return rate_date or now[:10]
 
@@ -1030,6 +1033,14 @@ class BankService:
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _rate_timestamp(rate_date: str) -> str | None:
+    """Turn an ISO date from the rate service into a stored timestamp."""
+    try:
+        return f"{date.fromisoformat(rate_date).isoformat()}T00:00:00"
+    except (TypeError, ValueError):
+        return None
 
 
 def add_months(start: date, months: int) -> date:

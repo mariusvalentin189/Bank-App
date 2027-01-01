@@ -12,6 +12,8 @@ My Bank is a local desktop application that simulates everyday online banking. Y
 
 > This is a learning and portfolio project. It does not connect to a real bank, and no real money is involved.
 
+> **A note on AI:** I built the first version of this project myself. I then cleaned up the code, added new features, and improved the design, documentation, and tests with the help of AI.
+
 ![Overview page](docs/overview.png)
 
 ## Table of Contents

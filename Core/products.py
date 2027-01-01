@@ -1,7 +1,7 @@
 """Term deposit products offered by the bank.
 
 Currently 1, 3, 6, 9, 12, 18, and 24 months. Interest is only paid into the
-account that opened the deposit. See ROADMAP.md.
+account that opened the deposit.
 """
 
 from decimal import Decimal
